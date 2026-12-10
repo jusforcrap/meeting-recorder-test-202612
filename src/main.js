@@ -45,7 +45,7 @@ checkCrashedSessions().then((msg) => msg && $('#banner').append(h('main', {}, h(
 
 if ('serviceWorker' in navigator) {
   if (new URLSearchParams(location.search).has('noisolation')) navigator.serviceWorker.getRegistrations().then((rs) => rs.forEach((r) => r.unregister()));
-  else navigator.serviceWorker.register('./sw.js').then(() => {
+  else navigator.serviceWorker.register('../sw.js', { scope: '../' }).then(() => {
     // first load: reload once so the page is served (and cross-origin isolated) by the service worker
     if (!navigator.serviceWorker.controller && !sessionStorage.getItem('sw-reloaded')) { sessionStorage.setItem('sw-reloaded', '1'); navigator.serviceWorker.ready.then(() => location.reload()); }
   }).catch(() => {});

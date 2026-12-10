@@ -70,3 +70,27 @@ export function mergeSmallClusters(items, labels, minSec = 8) {
   return renumber(labels.map((l) => map[l]));
 }
 function renumber(labels) { const m = new Map(); return labels.map((l) => { if (!m.has(l)) m.set(l, m.size); return m.get(l); }); }
+
+/**
+ * Clustering that scales to a 6-hour meeting (thousands of embeddings): a leader pass builds
+ * micro-clusters, then average-linkage runs on their centroids. Small inputs go straight to agglomerative.
+ */
+export function clusterLarge(items, threshold = 0.5, maxClusters = 0, cap = 300) {
+  if (items.length <= cap) return agglomerative(items, threshold, maxClusters);
+  let micro = 0.8, res;
+  do {
+    const cents = [], w = [], assign = [];
+    for (const it of items) {
+      const e = l2norm(it.emb); let best = -1, bs = -Infinity;
+      for (let j = 0; j < cents.length; j++) { const s = cosine(e, cents[j]); if (s > bs) { bs = s; best = j; } }
+      if (bs >= micro) {
+        const c = cents[best], wt = it.weight || 1, tot = w[best] + wt;
+        for (let d = 0; d < c.length; d++) c[d] = (c[d] * w[best] + e[d] * wt) / tot;
+        cents[best] = l2norm(c); w[best] = tot; assign.push(best);
+      } else { cents.push(Float32Array.from(e)); w.push(it.weight || 1); assign.push(cents.length - 1); }
+    }
+    res = { cents, w, assign }; micro -= 0.05;
+  } while (res.cents.length > cap && micro > 0.3);
+  const ml = agglomerative(res.cents.map((c, j) => ({ emb: c, weight: res.w[j] })), threshold, maxClusters);
+  return res.assign.map((a) => ml[a]);
+}

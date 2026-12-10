@@ -3,7 +3,7 @@
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { chromium } = require('playwright');
-const URL0 = process.env.URL || 'http://localhost:4173/';
+const URL0 = process.env.URL || 'http://localhost:4173/testkit/';
 const FIX = new URL('../test/fixtures/meeting.wav', import.meta.url).pathname;
 const FIX_SHORT = new URL('../test/fixtures/meeting-short.wav', import.meta.url).pathname; // < 45 s = one chunk per mode
 const OUT = process.env.OUT || '/tmp';

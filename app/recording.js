@@ -1,0 +1,95 @@
+// Live recording controller (main thread): mic → AudioWorklet → recorder worker; interruption handling, wake lock, crash recovery.
+import { put, get, all, update, logEvent } from './lib/db.js';
+import { getSettings, segConfig } from './lib/settings.js';
+import { ASSET_BASE } from '../src/ui.js';
+
+export let R = null; // current recording
+const listeners = new Set();
+export const onRecordingChange = (fn) => (listeners.add(fn), () => listeners.delete(fn));
+const emit = () => listeners.forEach((f) => f(R));
+const ping = new BroadcastChannel('mr-pipeline');
+
+export async function createSession({ title, participants, outputFormat }) {
+  const s = await getSettings();
+  const id = 'm' + Date.now().toString(36);
+  await put('sessions', { id, title: title || 'Meeting ' + new Date().toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }), startedAt: Date.now(), status: 'new', participants, outputFormat: outputFormat || s.outputFormat, speakerSettings: { threshold: s.speakerThreshold, minSec: s.minSpeakerSec }, overrides: {}, merges: {}, speechMs: 0, recordedMs: 0 });
+  return id;
+}
+
+export async function startRecording(sessionId) {
+  if (R) throw new Error('Already recording');
+  const s = await getSettings();
+  try { await navigator.storage.persist(); } catch {}
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: true } });
+  let ctx; try { ctx = new AudioContext({ sampleRate: 16000, latencyHint: 'playback' }); } catch { ctx = new AudioContext({ latencyHint: 'playback' }); }
+  await ctx.audioWorklet.addModule(ASSET_BASE + 'capture-worklet.js');
+  const node = new AudioWorkletNode(ctx, 'capture-processor', { numberOfOutputs: 1, outputChannelCount: [1] });
+  const g = ctx.createGain(); g.gain.value = 0; node.connect(g).connect(ctx.destination);
+  const src = ctx.createMediaStreamSource(stream); src.connect(node);
+  const worker = new Worker(new URL('./workers/recorder.worker.js', import.meta.url), { type: 'module' });
+  const ch = new MessageChannel(); node.port.postMessage({ port: ch.port1 }, [ch.port1]);
+  const at = Date.now();
+  R = { id: sessionId, stream, ctx, node, src, worker, started: at, paused: false, live: {}, level: 0, off: [], wake: null, interrupted: false };
+  node.port.onmessage = (e) => { if (e.data.level != null) R && (R.level = e.data.level); };
+  worker.onmessage = (e) => { const d = e.data; if (!R) return; if (d.type === 'live') R.live = d; if (d.type === 'error') logEvent(sessionId, 'recorder_error', { err: d.error }); if (d.type === 'stopped') R.onStopped?.(); };
+  worker.postMessage({ type: 'start', at, sessionId, base: ASSET_BASE, port: ch.port2, segConfig: segConfig(s) }, [ch.port2]);
+  await update('sessions', sessionId, (x) => { x.status = 'recording'; x.lastHeartbeat = at; x.resumes = (x.resumes || 0) + (x.recordingStartedAt ? 1 : 0); x.recordingStartedAt ??= at; });
+  monitors(); if (s.keepScreenOn) wakeLock();
+  if ('mediaSession' in navigator) { navigator.mediaSession.metadata = new MediaMetadata({ title: 'Recording meeting', artist: 'Meeting Recorder' }); navigator.mediaSession.playbackState = 'playing'; }
+  emit();
+}
+function on(t, e, f) { t.addEventListener(e, f); R.off.push(() => t.removeEventListener(e, f)); }
+function monitors() {
+  on(document, 'visibilitychange', () => { if (!R) return; logEvent(R.id, 'visibility', { state: document.visibilityState }); if (document.visibilityState === 'visible') { if (R.ctx.state !== 'running') R.ctx.resume().catch(() => {}); if (R.interrupted) reacquire(); } });
+  R.ctx.onstatechange = () => { if (R && !R.paused && R.ctx.state !== 'running' && R.ctx.state !== 'closed') R.ctx.resume().catch(() => {}); };
+  watch(R.stream.getAudioTracks()[0]);
+  const chk = async () => { try { const e = await navigator.storage.estimate(); const s = await getSettings(); if (R) { R.lowStorage = e.quota - e.usage < s.lowStorageMB * 1e6; emit(); } } catch {} };
+  chk(); R.storageTimer = setInterval(chk, 60000);
+}
+function watch(track) {
+  track.onmute = () => { if (!R) return; logEvent(R.id, 'mic_muted'); R.interrupted = true; R.worker.postMessage({ type: 'pause', at: Date.now() }); emit(); };
+  track.onunmute = () => { if (!R) return; logEvent(R.id, 'mic_unmuted'); R.interrupted = false; if (!R.paused) R.worker.postMessage({ type: 'resume', at: Date.now() }); emit(); };
+  track.onended = () => { if (!R) return; logEvent(R.id, 'mic_lost'); R.interrupted = true; R.worker.postMessage({ type: 'pause', at: Date.now() }); emit(); reacquire(); };
+}
+async function reacquire(attempt = 1) {
+  if (!R || R.reacq) return; R.reacq = true;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: true } });
+    R.src.disconnect(); R.stream.getTracks().forEach((t) => t.stop()); R.stream = stream; R.src = R.ctx.createMediaStreamSource(stream); R.src.connect(R.node); watch(stream.getAudioTracks()[0]);
+    R.interrupted = false; if (!R.paused) R.worker.postMessage({ type: 'resume', at: Date.now() });
+    logEvent(R.id, 'mic_reacquired', { attempt }); R.reacq = false; emit();
+  } catch (e) { R.reacq = false; logEvent(R?.id, 'mic_reacquire_failed', { attempt, err: String(e) }); if (R && attempt < 60) setTimeout(() => reacquire(attempt + 1), 5000); }
+}
+async function wakeLock() { try { R.wake = await navigator.wakeLock.request('screen'); } catch {} }
+
+export function togglePause() {
+  if (!R) return; R.paused = !R.paused;
+  R.node.port.postMessage({ paused: R.paused });
+  R.worker.postMessage({ type: R.paused ? 'pause' : 'resume', at: Date.now() });
+  update('sessions', R.id, (x) => { x.paused = R.paused; }); emit();
+}
+export async function stopRecording() {
+  if (!R) return; const r = R;
+  await new Promise((res) => { r.onStopped = res; r.worker.postMessage({ type: 'stop', at: Date.now() }); setTimeout(res, 20000); });
+  r.off.forEach((f) => f()); clearInterval(r.storageTimer); r.stream.getTracks().forEach((t) => t.stop()); r.ctx.close(); r.wake?.release?.(); r.worker.terminate();
+  if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'none';
+  R = null;
+  await update('sessions', r.id, (x) => { x.status = 'processing'; x.endedAt = Date.now(); x.paused = false; });
+  ping.postMessage({ type: 'session-ended', sessionId: r.id }); emit();
+}
+
+/** On app start: meetings that were recording when the app died are recovered and marked "interrupted". */
+export async function recoverCrashed() {
+  const list = (await all('sessions')).filter((s) => s.status === 'recording' && s.id !== R?.id);
+  for (const s of list) {
+    const w = new Worker(new URL('./workers/recorder.worker.js', import.meta.url), { type: 'module' });
+    await new Promise((res) => { w.onmessage = (e) => e.data.type === 'recovered' && res(); w.postMessage({ type: 'recover', sessionId: s.id }); setTimeout(res, 15000); });
+    w.terminate();
+    await update('sessions', s.id, (x) => { x.status = 'interrupted'; x.interruptedAt = x.lastHeartbeat || Date.now(); });
+    logEvent(s.id, 'recovered_after_crash');
+  }
+  return list;
+}
+
+// test hook (scripts/e2e-app.mjs simulates phone calls through it)
+self.__mr = { get R() { return R; } };

@@ -1,4 +1,50 @@
-# Meeting Recorder: Phase 0 Test Kit
+# Meeting Recorder (v1)
+
+**Live app:** https://jusforcrap.github.io/meeting-recorder-test-202612/ (Phase 0 test kit: `/testkit/`)
+
+A PWA for Android Chrome that records long in-person meetings, removes silence, transcribes Hinglish through Groq's free Whisper tier, and labels speakers on the phone. Built from the PRD v1 and the Phase 0 results.
+
+## Using it
+1. Open the link in Chrome on Android → ⋮ → **Add to Home screen** (install it: it keeps storage safer and behaves better in the background).
+2. **Settings** → paste a free Groq API key (console.groq.com). Stored only on the phone.
+3. **+ New meeting** → optional title and participants (the count helps speaker detection), an optional 8 s **voice sample** per person (reused in later meetings), and a transcript language:
+   - **Romanised Hinglish** (default): Whisper large-v3, English mode with a Hinglish prompt
+   - **Devanagari + English**: Whisper large-v3, automatic language
+   - **English translation**: Whisper translate
+4. **Start recording.** You can lock the screen. Live counters show elapsed time, speech captured, snippets transcribed and queued, with text appearing as snippets are transcribed. Speaker labels are provisional during the meeting.
+5. **End meeting.** Remaining snippets are processed and speakers are finalised (keep the app open until the meeting shows **Ready**).
+6. **Speakers** tab: play a clip per speaker, type names (every line updates), merge duplicates. Tap a name on any line to reassign it.
+7. **Export** tab: .txt (`[10:14:22] Rahul: …`), .md, .json, copy, share. "Delete raw audio" keeps the transcript and speaker clips.
+
+## How it works
+| Stage | Where | What |
+|---|---|---|
+| Capture | phone | AudioWorklet at 16 kHz → Silero VAD → snippets of 10–45 s split at 1.5 s pauses, 0.5 s pre-roll, silence over 4 s dropped |
+| Storage | phone | WAV per snippet in OPFS (flushed every ~3 s, recovered after crashes) + metadata in IndexedDB |
+| Transcription | Groq free tier | each snippet uploaded as soon as it is saved, in order, with retry for offline, 429 and errors |
+| Speakers | phone | pyannote-segmentation-3.0 + WeSpeaker ResNet34 per snippet (transformers.js/WASM); the session is clustered with the participant count, short fragments are folded in, and IDs stay stable across rebuilds |
+| Assembly | phone | words → speaker turns → blocks, with manual reassignments, merges and renames applied |
+
+**Resilience:** if a call mutes the mic or the mic is lost, the active snippet is closed and recording resumes automatically (the mic is re-acquired). If the app or phone dies, everything up to the crash is kept; the meeting shows as *Interrupted* with **Resume recording** / **Finish meeting**. Processing restarts automatically whenever the app is open.
+
+**Known limits (v1):** the app must stay open (screen can be locked; don't swipe it away). If Android kills it, recording stops until you reopen it. Speaker detection downloads about 30 MB of models once, and transcription needs internet (queued offline). Overlapping speech goes to the dominant speaker.
+
+## Development
+```bash
+npm install
+npm run dev                 # local dev server
+npm test                    # 31 unit/integration tests
+npm run build && npx vite preview --port 4173 &
+node scripts/e2e-app.mjs    # app: 23 browser checks (fake mic, mocked Groq, mock speaker models via ?mockdiar=1)
+node scripts/e2e.mjs        # test kit: 13 checks
+```
+Deploy: `npm run build`, then publish `dist/` to the `gh-pages` branch.
+
+Code: `app/` (views, recording controller, recorder + pipeline workers, assembly), `src/lib/` (shared segmenter, VAD/WAV, clustering, metrics, Groq client), `src/tabs/` + `testkit/` (Phase 0 test kit), `cloud/` (Modal whisperX fallback).
+
+---
+
+# Phase 0 Test Kit (at /testkit/)
 
 A small web app (PWA) that answers the go/no-go questions in the implementation plan **on your real phone** before the product is built. Each tab is one test and ends with a PASS/FAIL table and a JSON export.
 

@@ -4,18 +4,17 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#1f3a8a" />
+  <meta name="asset-base" content="./" />
   <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="icon" href="./icon.svg" />
-  <title>Meeting Recorder – Phase 0 Test Kit</title>
+  <title>Meeting Recorder</title>
   <link rel="stylesheet" href="./src/style.css" />
+  <link rel="stylesheet" href="./app/app.css" />
 </head>
 <body>
-  <header>
-    <h1>Phase 0 Test Kit</h1>
-    <nav id="tabs"></nav>
-  </header>
+  <header class="apphdr"><a href="#/" class="brand">● Meeting Recorder</a><a href="#/settings" class="hdrlink">Settings</a></header>
   <div id="banner"></div>
   <main id="view"></main>
-  <script type="module" src="./src/main.js"></script>
+  <script type="module" src="./app/main.js"></script>
 </body>
 </html>

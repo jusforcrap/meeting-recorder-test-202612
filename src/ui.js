@@ -19,3 +19,6 @@ export function download(name, data, type = 'application/octet-stream') {
 }
 export function verdict(ok, warn = false) { return h('span', { class: ok ? 'pass' : warn ? 'warn' : 'fail' }, ok ? 'PASS' : warn ? 'CHECK' : 'FAIL'); }
 export function statBox(label, value) { return h('div', { class: 'stat' }, h('b', {}, value), h('span', {}, label)); }
+
+/** Where public assets (worklet, models, ort) live, relative to the page: <meta name=asset-base>. */
+export const ASSET_BASE = new URL(document.querySelector('meta[name=asset-base]')?.content || './', location.href).href;

@@ -1,12 +1,12 @@
 // T1: 6-hour background recording soak test (capture + VAD + segmentation + storage + interruptions + crash recovery + optional live upload).
-import { h, fmtDur, fmtBytes, pct, download, verdict, statBox } from '../ui.js';
+import { ASSET_BASE, h, fmtDur, fmtBytes, pct, download, verdict, statBox } from '../ui.js';
 import { put, get, all, bySession, logEvent, deleteSessionData } from '../lib/db.js';
 import { DEFAULT_SEG_CONFIG } from '../lib/segmenter.js';
 import { getSettings } from '../settings.js';
 import { decodeWav, encodeWav } from '../lib/wav.js';
 import { loadSessionAudio } from '../lib/session-audio.js';
 
-const BASE = new URL('./', location.href).href;
+const BASE = ASSET_BASE;
 let R = null; // live recording state (survives tab switches)
 
 export async function checkCrashedSessions() {

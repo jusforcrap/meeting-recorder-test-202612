@@ -1,5 +1,5 @@
 // T3: on-device speaker detection – speed, sustained load (heat/battery), accuracy, enrollment, and end-to-end transcript.
-import { h, download, pct, verdict, fmtDur, fmtBytes, statBox } from '../ui.js';
+import { ASSET_BASE, h, download, pct, verdict, fmtDur, fmtBytes, statBox } from '../ui.js';
 import { all, put, kv } from '../lib/db.js';
 import { getSettings } from '../settings.js';
 import { agglomerative, centroids, matchEnrolled, mergeSmallClusters } from '../lib/cluster.js';
@@ -8,7 +8,7 @@ import { assignWords, wordsToBlocks, exportTxt, exportMd, exportJson, fmtClock }
 import { loadSessionAudio, decodeFileTo16k } from '../lib/session-audio.js';
 import { MODES, runMode } from './transcribe.js';
 
-const BASE = new URL('./', location.href).href;
+const BASE = ASSET_BASE;
 const COLORS = ['#4e79a7', '#f28e2b', '#59a14f', '#e15759', '#b07aa1', '#76b7b2', '#edc948', '#ff9da7', '#9c755f', '#bab0ac'];
 let W = null, loaded = false;
 function worker() {
