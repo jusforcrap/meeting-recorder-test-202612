@@ -6,7 +6,8 @@ import { R, startRecording, stopRecording, togglePause, onRecordingChange } from
 import { pipeline, pipelineStatus } from '../main.js';
 import { rebuildSession } from '../lib/assembly.js';
 import { sessionDir, removeSessionAudio, removeSessionAll } from '../lib/opfs.js';
-import { decodeWav, encodeWav } from '../../src/lib/wav.js';
+import { decodeWav, encodeWav, wavHeader } from '../../src/lib/wav.js';
+import { fmtBytes } from '../../src/ui.js';
 import { STATUS } from './home.js';
 
 const COLORS = ['#1a73e8', '#e8710a', '#188038', '#d93025', '#9334e6', '#12b5cb', '#b06000', '#e52592', '#5f6368', '#7cb342'];
@@ -158,6 +159,23 @@ export async function render(sid) {
           h('td', {}, x.words ?? '–'),
           h('td', {}, x.status === 'saved' && !sess.audioDeleted ? h('button', { class: 'btn sec', onclick: async (e) => { try { const sn = data.snippets.find((y) => y.index === x.index - 1); const f = await (await (await dir).getFileHandle(sn.file)).getFile(); const a = new Audio(URL.createObjectURL(f)); a.play(); e.target.textContent = '■'; a.onended = () => (e.target.textContent = '▶'); } catch { e.target.textContent = '–'; } } }, '▶') : ''))))));
   }
+  /** All saved snippets as one WAV (0.5 s gap between snippets). Built from file slices, so nothing big is held in memory. */
+  async function downloadAudio(btn, base) {
+    const label = btn.textContent; btn.disabled = true; btn.textContent = 'Preparing…';
+    try {
+      const dir = await sessionDir(sid), parts = [], gap = new Uint8Array(16000); let bytes = 0, missing = 0;
+      for (const sn of data.snippets.filter((x) => x.status === 'saved')) {
+        let f; try { f = await (await dir.getFileHandle(sn.file)).getFile(); } catch { missing++; continue; }
+        if (f.size <= 44) continue;
+        if (parts.length) { parts.push(gap); bytes += gap.length; }
+        parts.push(f.slice(44)); bytes += f.size - 44;
+      }
+      if (!parts.length) { btn.textContent = 'No audio found'; return; }
+      download(`${base}_audio.wav`, new Blob([wavHeader(16000, bytes / 2), ...parts], { type: 'audio/wav' }));
+      btn.textContent = missing ? `Downloaded (${missing} snippet(s) missing)` : 'Downloaded ✓';
+    } catch (e) { btn.textContent = 'Failed: ' + (e.message || e); }
+    finally { setTimeout(() => { btn.textContent = label; btn.disabled = false; }, 4000); }
+  }
   function exportText() { return data.blocks.map((b) => `[${clock(b.start)}] ${nameOf(b.speakerId)}: ${b.text}`).join('\n'); }
   function drawExport() {
     const { sess } = data; const base = sess.title.replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '_') || 'meeting';
@@ -172,6 +190,9 @@ export async function render(sid) {
         h('button', { class: 'btn', onclick: () => download(base + '.json', json(), 'application/json') }, '.json'),
         h('button', { class: 'btn sec', onclick: async (e) => { await navigator.clipboard.writeText(exportText()); e.target.textContent = 'Copied ✓'; } }, 'Copy text'),
         navigator.share ? h('button', { class: 'btn sec', onclick: () => navigator.share({ title: sess.title, text: exportText() }).catch(() => {}) }, 'Share…') : ''),
+      h('h3', {}, 'Audio'),
+      sess.audioDeleted ? '' : h('div', { class: 'row' }, h('button', { class: 'btn sec', disabled: R?.id === sid, onclick: (e) => downloadAudio(e.target, base) }, '⬇ Download audio (.wav)'),
+        h('span', { class: 'mut' }, `${fmtBytes(data.snippets.filter((x) => x.status === 'saved').reduce((a, x) => a + (x.durationMs || 0) * 32, 0))} · speech only, silences removed`)),
       h('h3', {}, 'Storage'),
       sess.audioDeleted ? h('p', { class: 'mut' }, 'Raw audio deleted; transcript and speaker clips kept.') :
         h('button', { class: 'btn sec', disabled: !ready, onclick: async () => { if (!confirm('Delete the raw audio of this meeting? The transcript and short speaker clips are kept. This cannot be undone.')) return; await removeSessionAudio(sid); await update('sessions', sid, (x) => { x.audioDeleted = true; }); refresh(true); } }, 'Delete raw audio (keep transcript)'),

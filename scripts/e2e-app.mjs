@@ -113,6 +113,10 @@ check('TXT export format [HH:MM:SS] Name: text', /^\[\d\d:\d\d:\d\d\] [^:]+: .+/
 const [dj] = await Promise.all([page.waitForEvent('download'), page.click('button:text-is(".json")')]);
 const j = JSON.parse(require('fs').readFileSync(await dj.path(), 'utf8'));
 check('JSON export has speakers, blocks and diagnostics', j.blocks?.length > 0 && j.speakers?.length > 0 && j.diagnostics?.snippets?.length > 0, `${j.blocks.length} blocks, ${j.diagnostics?.snippets?.length} snippets in diagnostics`);
+const [da] = await Promise.all([page.waitForEvent('download'), page.click('text=⬇ Download audio (.wav)')]);
+const wav = require('fs').readFileSync(await da.path());
+const dataLen = wav.readUInt32LE(40), secs = dataLen / 32000;
+check('Download audio gives one valid WAV of all speech', wav.toString('ascii', 0, 4) === 'RIFF' && wav.toString('ascii', 8, 12) === 'WAVE' && wav.readUInt32LE(24) === 16000 && dataLen === wav.length - 44 && secs > 30, `${secs.toFixed(1)} s, ${da.suggestedFilename()}`);
 page.once('dialog', (d) => d.accept());
 await page.click('text=Delete raw audio (keep transcript)'); await sleep(1500);
 check('Raw audio deleted, transcript kept', /Raw audio deleted/.test(await text()));
