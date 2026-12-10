@@ -1,0 +1,26 @@
+{
+  "name": "phase0-testkit",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "dev": "vite --host",
+    "build": "vite build",
+    "assets": "node scripts/copy-assets.mjs",
+    "predev": "node scripts/copy-assets.mjs",
+    "prebuild": "node scripts/copy-assets.mjs",
+    "postbuild": "node -e \"const fs=require('fs');for(const f of fs.readdirSync('dist/assets'))if(f.endsWith('.wasm'))fs.rmSync('dist/assets/'+f)\""
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@huggingface/transformers": "^4.3.2",
+    "@ricky0123/vad-web": "^0.0.31"
+  },
+  "devDependencies": {
+    "vite": "^8.4.2"
+  },
+  "type": "module"
+}
