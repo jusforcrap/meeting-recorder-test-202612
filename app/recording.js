@@ -33,10 +33,26 @@ export async function startRecording(sessionId) {
   node.port.onmessage = (e) => { if (e.data.level != null) R && (R.level = e.data.level); };
   worker.onmessage = (e) => { const d = e.data; if (!R) return; if (d.type === 'live') R.live = d; if (d.type === 'error') logEvent(sessionId, 'recorder_error', { err: d.error }); if (d.type === 'stopped') R.onStopped?.(); };
   worker.postMessage({ type: 'start', at, sessionId, base: ASSET_BASE, port: ch.port2, segConfig: segConfig(s) }, [ch.port2]);
-  await update('sessions', sessionId, (x) => { x.status = 'recording'; x.lastHeartbeat = at; x.resumes = (x.resumes || 0) + (x.recordingStartedAt ? 1 : 0); x.recordingStartedAt ??= at; });
+  let part = null;
+  if (s.keepFullRecording) { try { part = startFull(); } catch (e) { logEvent(sessionId, 'full_recording_unavailable', { err: String(e) }); } }
+  await update('sessions', sessionId, (x) => { x.status = 'recording'; x.lastHeartbeat = at; x.resumes = (x.resumes || 0) + (x.recordingStartedAt ? 1 : 0); x.recordingStartedAt ??= at; if (part) (x.fullParts ||= []).push(part); });
   monitors(); if (s.keepScreenOn) wakeLock();
   if ('mediaSession' in navigator) { navigator.mediaSession.metadata = new MediaMetadata({ title: 'Recording meeting', artist: 'Meeting Recorder' }); navigator.mediaSession.playbackState = 'playing'; }
   emit();
+}
+/** Full recording (silences included): the mic audio, compressed (Opus ≈ 14 MB/hour), streamed into the recorder worker which appends it to OPFS every 5 s.
+ *  Taken from the audio graph, so it survives mic re-acquisition and keeps running (as silence) through phone-call interruptions. One file per recording run. */
+function startFull() {
+  const mime = ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus', 'audio/mp4'].find((m) => MediaRecorder.isTypeSupported(m));
+  if (!mime) throw new Error('no supported compressed audio format');
+  const dest = R.ctx.createMediaStreamDestination(); R.src.connect(dest);
+  const ext = mime.startsWith('audio/webm') ? 'webm' : mime.startsWith('audio/ogg') ? 'ogg' : 'm4a';
+  const file = `full-${Date.now().toString(36)}.${ext}`;
+  const rec = new MediaRecorder(dest.stream, { mimeType: mime, audioBitsPerSecond: 32000 });
+  rec.ondataavailable = (e) => { if (e.data.size && R?.worker) R.worker.postMessage({ type: 'full', file, blob: e.data }); };
+  rec.onerror = (e) => logEvent(R?.id, 'full_recording_error', { err: String(e.error || e) });
+  rec.start(5000); R.full = { rec, dest };
+  return { file, mime, startedAt: Date.now() };
 }
 function on(t, e, f) { t.addEventListener(e, f); R.off.push(() => t.removeEventListener(e, f)); }
 function monitors() {
@@ -55,7 +71,7 @@ async function reacquire(attempt = 1) {
   if (!R || R.reacq) return; R.reacq = true;
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: true } });
-    R.src.disconnect(); R.stream.getTracks().forEach((t) => t.stop()); R.stream = stream; R.src = R.ctx.createMediaStreamSource(stream); R.src.connect(R.node); watch(stream.getAudioTracks()[0]);
+    R.src.disconnect(); R.stream.getTracks().forEach((t) => t.stop()); R.stream = stream; R.src = R.ctx.createMediaStreamSource(stream); R.src.connect(R.node); if (R.full) R.src.connect(R.full.dest); watch(stream.getAudioTracks()[0]);
     R.interrupted = false; if (!R.paused) R.worker.postMessage({ type: 'resume', at: Date.now() });
     logEvent(R.id, 'mic_reacquired', { attempt }); R.reacq = false; emit();
   } catch (e) { R.reacq = false; logEvent(R?.id, 'mic_reacquire_failed', { attempt, err: String(e) }); if (R && attempt < 60) setTimeout(() => reacquire(attempt + 1), 5000); }
@@ -65,11 +81,13 @@ async function wakeLock() { try { R.wake = await navigator.wakeLock.request('scr
 export function togglePause() {
   if (!R) return; R.paused = !R.paused;
   R.node.port.postMessage({ paused: R.paused });
+  try { if (R.full) R.paused ? R.full.rec.pause() : R.full.rec.resume(); } catch {}
   R.worker.postMessage({ type: R.paused ? 'pause' : 'resume', at: Date.now() });
   update('sessions', R.id, (x) => { x.paused = R.paused; }); emit();
 }
 export async function stopRecording() {
   if (!R) return; const r = R;
+  if (r.full && r.full.rec.state !== 'inactive') await new Promise((res) => { r.full.rec.addEventListener('stop', res, { once: true }); r.full.rec.stop(); setTimeout(res, 5000); });
   await new Promise((res) => { r.onStopped = res; r.worker.postMessage({ type: 'stop', at: Date.now() }); setTimeout(res, 20000); });
   r.off.forEach((f) => f()); clearInterval(r.storageTimer); r.stream.getTracks().forEach((t) => t.stop()); r.ctx.close(); r.wake?.release?.(); r.worker.terminate();
   if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'none';

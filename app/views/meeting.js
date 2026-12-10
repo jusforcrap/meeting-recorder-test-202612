@@ -176,6 +176,21 @@ export async function render(sid) {
     } catch (e) { btn.textContent = 'Failed: ' + (e.message || e); }
     finally { setTimeout(() => { btn.textContent = label; btn.disabled = false; }, 4000); }
   }
+  /** The full recording (silences included): one compressed file per recording run (a resumed meeting has several parts). */
+  async function downloadFull(btn, base) {
+    const label = btn.textContent; btn.disabled = true;
+    try {
+      const dir = await sessionDir(sid), parts = data.sess.fullParts || []; let n = 0;
+      for (const [i, p] of parts.entries()) {
+        let f; try { f = await (await dir.getFileHandle(p.file)).getFile(); } catch { continue; }
+        if (!f.size) continue;
+        if (n) await new Promise((r) => setTimeout(r, 800));
+        download(`${base}_full${parts.length > 1 ? '_part' + (i + 1) : ''}.${p.file.split('.').pop()}`, f); n++;
+      }
+      btn.textContent = n ? `Downloaded ${n > 1 ? n + ' parts ' : ''}✓` : 'No full recording found';
+    } catch (e) { btn.textContent = 'Failed: ' + (e.message || e); }
+    finally { setTimeout(() => { btn.textContent = label; btn.disabled = false; }, 4000); }
+  }
   function exportText() { return data.blocks.map((b) => `[${clock(b.start)}] ${nameOf(b.speakerId)}: ${b.text}`).join('\n'); }
   function drawExport() {
     const { sess } = data; const base = sess.title.replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '_') || 'meeting';
@@ -193,6 +208,9 @@ export async function render(sid) {
       h('h3', {}, 'Audio'),
       sess.audioDeleted ? '' : h('div', { class: 'row' }, h('button', { class: 'btn sec', disabled: R?.id === sid, onclick: (e) => downloadAudio(e.target, base) }, '⬇ Download audio (.wav)'),
         h('span', { class: 'mut' }, `${fmtBytes(data.snippets.filter((x) => x.status === 'saved').reduce((a, x) => a + (x.durationMs || 0) * 32, 0))} · speech only, silences removed`)),
+      sess.audioDeleted ? '' : sess.fullParts?.length ? h('div', { class: 'row' }, h('button', { class: 'btn sec', disabled: R?.id === sid, onclick: (e) => downloadFull(e.target, base) }, '⬇ Download full recording'),
+        h('span', { class: 'mut' }, `≈ ${fmtBytes((sess.recordedMs || 0) * 4)} · everything incl. silences${sess.fullParts.length > 1 ? ` · ${sess.fullParts.length} parts (recording was resumed)` : ''}`))
+        : h('p', { class: 'mut' }, 'No full recording for this meeting (it was recorded before this option existed, or it is turned off in Settings).'),
       h('h3', {}, 'Storage'),
       sess.audioDeleted ? h('p', { class: 'mut' }, 'Raw audio deleted; transcript and speaker clips kept.') :
         h('button', { class: 'btn sec', disabled: !ready, onclick: async () => { if (!confirm('Delete the raw audio of this meeting? The transcript and short speaker clips are kept. This cannot be undone.')) return; await removeSessionAudio(sid); await update('sessions', sid, (x) => { x.audioDeleted = true; }); refresh(true); } }, 'Delete raw audio (keep transcript)'),

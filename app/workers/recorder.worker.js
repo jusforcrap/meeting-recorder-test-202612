@@ -60,6 +60,10 @@ async function handle(e) {
     if (meta.status === 'saved') ping.postMessage({ type: 'snippet', sessionId: S.id });
   }
 }
+async function appendFull(file, blob) {
+  if (S.full?.file !== file) { try { S.full?.h.close(); } catch {} const h = await (await S.dir.getFileHandle(file, { create: true })).createSyncAccessHandle(); S.full = { file, h, at: h.getSize() }; }
+  const buf = new Uint8Array(await blob.arrayBuffer()); S.full.h.write(buf, { at: S.full.at }); S.full.at += buf.length; S.full.h.flush();
+}
 async function heartbeat() {
   if (!S) return;
   const now = Date.now();
@@ -101,8 +105,10 @@ self.onmessage = async (ev) => {
       if (S.paused) { S.paused = false; S.resumedAt = d.at; S.anchors.push({ frame: S.frames, wall: d.at }); }
     } else if (d.type === 'newport') {
       d.port.onmessage = (m) => (S.chain = (S.chain || Promise.resolve()).then(() => onFrame(m.data)));
+    } else if (d.type === 'full') {
+      S.fullChain = (S.fullChain || Promise.resolve()).then(() => appendFull(d.file, d.blob)).catch((e) => logEvent(S.id, 'full_recording_error', { err: String(e) }));
     } else if (d.type === 'stop') {
-      await (S.chain || Promise.resolve());
+      await (S.chain || Promise.resolve()); await (S.fullChain || Promise.resolve()); try { S.full?.h.close(); } catch {} S.full = null;
       for (const e of S.seg.flush(S.frames)) await handle(e);
       if (!S.paused) { S.recMs += d.at - S.resumedAt; S.paused = true; }
       await heartbeat(); S.stopped = true; clearInterval(S.hb); clearInterval(S.live);

@@ -15,7 +15,7 @@ export function fmtBytes(b) { if (b == null) return '–'; const u = ['B', 'KB',
 export const pct = (x, d = 1) => (x == null || !isFinite(x) ? '–' : `${(x * 100).toFixed(d)}%`);
 export function download(name, data, type = 'application/octet-stream') {
   const url = URL.createObjectURL(data instanceof Blob ? data : new Blob([data], { type }));
-  const a = h('a', { href: url, download: name }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 5000);
+  const a = h('a', { href: url, download: name }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 export function verdict(ok, warn = false) { return h('span', { class: ok ? 'pass' : warn ? 'warn' : 'fail' }, ok ? 'PASS' : warn ? 'CHECK' : 'FAIL'); }
 export function statBox(label, value) { return h('div', { class: 'stat' }, h('b', {}, value), h('span', {}, label)); }

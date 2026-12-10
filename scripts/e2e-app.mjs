@@ -117,6 +117,14 @@ const [da] = await Promise.all([page.waitForEvent('download'), page.click('text=
 const wav = require('fs').readFileSync(await da.path());
 const dataLen = wav.readUInt32LE(40), secs = dataLen / 32000;
 check('Download audio gives one valid WAV of all speech', wav.toString('ascii', 0, 4) === 'RIFF' && wav.toString('ascii', 8, 12) === 'WAVE' && wav.readUInt32LE(24) === 16000 && dataLen === wav.length - 44 && secs > 30, `${secs.toFixed(1)} s, ${da.suggestedFilename()}`);
+const fulls = []; const onDl = (d) => fulls.push(d); page.on('download', onDl);
+await page.click('text=⬇ Download full recording'); await sleep(4000); page.off('download', onDl);
+const fullInfo = [];
+for (const d of fulls) { const b = require('fs').readFileSync(await d.path()); const dur = await page.evaluate(async (arr) => { const ab = new Uint8Array(arr).buffer; const ctx = new OfflineAudioContext(1, 1, 16000); return (await ctx.decodeAudioData(ab)).duration; }, [...b]); fullInfo.push({ name: d.suggestedFilename(), bytes: b.length, ebml: b.readUInt32BE(0) === 0x1a45dfa3, dur }); }
+const recSec = await page.evaluate(async (sid) => { const db = await new Promise((r) => { const q = indexedDB.open('meeting-recorder'); q.onsuccess = () => r(q.result); }); return new Promise((r) => { const q = db.transaction('sessions').objectStore('sessions').get(sid); q.onsuccess = () => r(q.result.recordedMs / 1000); }); }, sid);
+const fullSec = fullInfo.reduce((a, x) => a + x.dur, 0);
+check('Download full recording gives the whole meeting incl. silences (one part per recording run)', fulls.length === 2 && fullInfo.every((x) => x.ebml && x.dur > 1) && fullSec > secs && Math.abs(fullSec - recSec) < Math.max(10, recSec * 0.15),
+  fullInfo.map((x) => `${x.name} ${x.dur.toFixed(1)} s ${(x.bytes / 1024).toFixed(0)} KB`).join(', ') + ` · total ${fullSec.toFixed(1)} s vs recorded ${recSec.toFixed(1)} s, speech ${secs.toFixed(1)} s`);
 page.once('dialog', (d) => d.accept());
 await page.click('text=Delete raw audio (keep transcript)'); await sleep(1500);
 check('Raw audio deleted, transcript kept', /Raw audio deleted/.test(await text()));

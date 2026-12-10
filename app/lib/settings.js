@@ -13,7 +13,7 @@ export const DEFAULTS = {
   speakerThreshold: 0.43, minSpeakerSec: 8,
   segModel: 'onnx-community/pyannote-segmentation-3.0', embModel: 'onnx-community/wespeaker-voxceleb-resnet34-LM',
   llmModel: 'llama-3.3-70b-versatile', minWordsPerSec: 0.8,
-  lowStorageMB: 500, keepScreenOn: false, mockDiarization: false,
+  lowStorageMB: 500, keepScreenOn: false, keepFullRecording: true, mockDiarization: false,
 };
 let cache = null;
 export async function getSettings() { if (!cache) cache = { ...DEFAULTS, ...((await kv.get('settings')) || {}) }; return cache; }
