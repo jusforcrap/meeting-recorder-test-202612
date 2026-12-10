@@ -22,3 +22,21 @@ test('enrollment names clusters', () => {
   const m = matchEnrolled(centroids(items, labels), [{ name: 'Priya', emb: near(b, 0.3) }, { name: 'Rahul', emb: near(a, 0.3) }]);
   assert.equal(m[labels[0]].name, 'Rahul'); assert.equal(m[labels[2]].name, 'Priya');
 });
+
+test('phantom fragments are folded into real speakers (2 real + short edge clips)', async () => {
+  const { mergeSmallClusters } = await import('../src/lib/cluster.js');
+  const a = speaker(), b = speaker();
+  const items = [];
+  for (let i = 0; i < 20; i++) items.push({ emb: near(i % 2 ? a : b, 0.5), weight: 4 });
+  for (let i = 0; i < 5; i++) items.push({ emb: near(i % 2 ? a : b, 2.5), weight: 0.8 }); // noisy short fragments
+  const raw = agglomerative(items, 0.5);
+  const merged = mergeSmallClusters(items, raw, 8);
+  assert.ok(new Set(raw).size > 2, 'noisy fragments create extra clusters');
+  assert.equal(new Set(merged).size, 2);
+});
+test('maxClusters forces the known participant count', () => {
+  const s = [speaker(), speaker(), speaker()];
+  const items = []; for (let i = 0; i < 30; i++) items.push({ emb: near(s[i % 3], 0.4), weight: 2 });
+  assert.equal(new Set(agglomerative(items, 0.99, 2)).size, 2);
+  assert.equal(new Set(agglomerative(items, 0.99, 0)).size, 30);
+});

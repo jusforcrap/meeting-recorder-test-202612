@@ -7,7 +7,7 @@ export function cosine(a, b) { let s = 0, na = 0, nb = 0; for (let i = 0; i < a.
  * items: [{emb: Float32Array, weight: number}] ; threshold: merge while best avg similarity >= threshold.
  * Returns array of cluster ids (0..k-1), ordered by first appearance.
  */
-export function agglomerative(items, threshold = 0.5) {
+export function agglomerative(items, threshold = 0.5, maxClusters = 0) {
   const n = items.length;
   if (!n) return [];
   const E = items.map((it) => l2norm(it.emb));
@@ -18,7 +18,7 @@ export function agglomerative(items, threshold = 0.5) {
   while (clusters.length > 1) {
     let bi = -1, bj = -1, best = -Infinity;
     for (let i = 0; i < clusters.length; i++) for (let j = i + 1; j < clusters.length; j++) if (C[i][j] > best) { best = C[i][j]; bi = i; bj = j; }
-    if (best < threshold) break;
+    if (best < threshold && !(maxClusters > 0 && clusters.length > maxClusters)) break;
     const a = clusters[bi], b = clusters[bj], wa = a.length, wb = b.length;
     const merged = a.concat(b);
     // Lance-Williams update for average linkage
@@ -48,3 +48,25 @@ export function matchEnrolled(cents, enrolled, minSim = 0.45) {
   for (const [s, ci, pi] of pairs) { if (s < minSim) break; if (done.has(ci) || used.has(pi)) continue; out[ci] = { name: enrolled[pi].name, sim: s }; done.add(ci); used.add(pi); }
   return out;
 }
+
+/**
+ * Fold clusters whose total speech is below minSec into the most similar large cluster.
+ * Short/edge fragments give unreliable embeddings and otherwise become phantom speakers.
+ */
+export function mergeSmallClusters(items, labels, minSec = 8) {
+  const k = Math.max(-1, ...labels) + 1;
+  const dur = new Array(k).fill(0);
+  items.forEach((it, i) => (dur[labels[i]] += it.weight || 0));
+  const big = [...dur.keys()].filter((c) => dur[c] >= minSec);
+  if (!big.length || big.length === k) return renumber(labels);
+  const cents = centroids(items, labels);
+  const map = {};
+  for (let c = 0; c < k; c++) {
+    if (dur[c] >= minSec) { map[c] = c; continue; }
+    let best = big[0], bs = -Infinity;
+    for (const b of big) { const s = cosine(cents[c], cents[b]); if (s > bs) { bs = s; best = b; } }
+    map[c] = best;
+  }
+  return renumber(labels.map((l) => map[l]));
+}
+function renumber(labels) { const m = new Map(); return labels.map((l) => { if (!m.has(l)) m.set(l, m.size); return m.get(l); }); }

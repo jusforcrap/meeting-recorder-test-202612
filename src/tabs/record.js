@@ -48,7 +48,7 @@ async function startRecording(opts, ui) {
   R = { id, sess, stream, ctx, node, src, worker, started: Date.now(), paused: false, live: {}, level: 0, wakeLock: null, listeners: [], ui, reacquiring: false };
   node.port.onmessage = (e) => { if (e.data.level != null) R.level = e.data.level; };
   worker.onmessage = (e) => onWorkerMsg(e.data);
-  worker.postMessage({ type: 'start', at: captureStart, sessionId: id, base: BASE, port: ch.port2, segConfig: opts.seg, groq: opts.upload ? { enabled: true, key: settings.groqKey, model: settings.asrModel, language: settings.asrLanguage, prompt: settings.asrPrompt } : { enabled: false } }, [ch.port2]);
+  worker.postMessage({ type: 'start', at: captureStart, keepDiscarded: !!opts.keepDiscarded, sessionId: id, base: BASE, port: ch.port2, segConfig: opts.seg, groq: opts.upload ? { enabled: true, key: settings.groqKey, model: settings.asrModel, language: settings.asrLanguage, prompt: settings.asrPrompt } : { enabled: false } }, [ch.port2]);
   await logEvent(id, 'start', { ctxRate: ctx.sampleRate, track: stream.getAudioTracks()[0].getSettings(), visibility: document.visibilityState });
   attachMonitors();
   if (opts.wakeLock) acquireWakeLock();
@@ -172,7 +172,9 @@ export async function buildReport(id) {
     ['Screen-off / backgrounded time', fmtDur(hiddenMs), hiddenMs >= 0.5 * r.wallMs, true],
     ['Worker heartbeat never stalled > 30 s', `${stalls.length} stalls`, !stalls.length],
     ['Battery drain ≤ 6.5%/h on battery (≈ ≤ 40% in 6 h)', drainPerHour == null ? (r.charging ? 'charging the whole time' : 'n/a') : pct(drainPerHour) + '/h', drainPerHour != null && drainPerHour <= 0.065, drainPerHour == null],
-    ['VAD CPU cost < 10% of one core', pct(r.vadCpu), r.vadCpu != null && r.vadCpu < 0.1],
+    ['VAD CPU cost < 10% of one core (battery result matters more)', pct(r.vadCpu), r.vadCpu != null && r.vadCpu < 0.1, r.vadCpu != null && r.vadCpu < 0.2],
+    ['Persistent storage granted (else Android may clear audio when low on space; install to home screen)', String(!!s.persisted), !!s.persisted, true],
+    ['Speech detection: little real speech discarded (listen to DISCARDED clips to confirm)', `${r.snippets.discarded} discarded, ${(sn.filter((x) => x.status === 'saved').reduce((a, x) => a + (x.speechMs || 0), 0) / 1000).toFixed(1)} s clear speech in ${(r.speechSavedMs / 1000).toFixed(1)} s saved`, r.snippets.discarded <= Math.max(2, r.snippets.saved * 0.2), true],
     ['Every snippet ≤ 45 s', `${(r.snippets.maxMs / 1000).toFixed(1)} s max, ${(r.snippets.avgMs / 1000).toFixed(1)} s avg`, r.snippets.maxMs <= 45100],
     ['No snippets lost', `${r.snippets.lost} lost, ${r.snippets.recovered} recovered`, r.snippets.lost === 0],
     ['Interruptions handled (mute/ended → resumed)', `${count('track_mute') + count('track_ended')} interruptions, ${count('mic_reacquired') + count('track_unmute')} resumes, ${count('mic_reacquire_failed')} failed re-acquires`, count('mic_reacquire_failed') === 0, count('track_mute') + count('track_ended') === 0],
@@ -197,11 +199,11 @@ function reportView(r, refresh) {
       h('button', { class: 'btn danger', onclick: async () => { if (!confirm('Delete this session, its audio and logs?')) return; const root = await navigator.storage.getDirectory(); await (await root.getDirectoryHandle('sessions', { create: true })).removeEntry(s.id, { recursive: true }).catch(() => {}); await deleteSessionData(s.id); refresh(); } }, 'Delete session')));
 }
 async function snippetList(id, card) {
-  const sn = (await bySession('snippets', id)).filter((x) => x.status === 'saved').sort((a, b) => a.index - b.index);
+  const sn = (await bySession('snippets', id)).filter((x) => x.status === 'saved' || x.kept).sort((a, b) => a.index - b.index);
   const tr = Object.fromEntries((await bySession('transcripts', id)).map((t) => [t.id, t]));
   const root = await navigator.storage.getDirectory(); const dir = await (await root.getDirectoryHandle('sessions')).getDirectoryHandle(id);
   card.append(h('table', {}, h('tbody', {}, sn.slice(-300).map((x) => h('tr', {},
-    h('td', {}, '#' + x.index), h('td', {}, new Date(x.wallStart).toLocaleTimeString()), h('td', {}, (x.durationMs / 1000).toFixed(1) + 's ' + x.reason + (x.recovered ? ' (recovered)' : '')),
+    h('td', {}, '#' + x.index), h('td', {}, new Date(x.wallStart).toLocaleTimeString()), h('td', {}, (x.durationMs / 1000).toFixed(1) + 's ' + x.reason + (x.recovered ? ' (recovered)' : ''), x.status === 'discarded' ? h('div', { class: 'warn' }, 'DISCARDED – was this real speech?') : '', x.maxProb != null ? h('div', { class: 'mut' }, `speech score max ${x.maxProb} / avg ${x.meanProb}`) : ''),
     h('td', {}, x.asr ? `${x.asr}${x.asrError ? ': ' + x.asrError : ''}` : '', tr[x.id] ? h('div', {}, tr[x.id].text) : ''),
     h('td', {}, h('button', { class: 'btn sec', onclick: async (e) => { const f = await (await dir.getFileHandle(x.file)).getFile(); const a = h('audio', { controls: true, src: URL.createObjectURL(f) }); e.target.replaceWith(a); a.play(); } }, '▶')))))));
 }
@@ -213,10 +215,10 @@ export async function render() {
   const num = (k, label) => h('label', { class: 'col' }, h('span', { class: 'mut' }, label), h('input', { type: 'number', value: seg[k], step: 'any', oninput: (e) => (seg[k] = +e.target.value) }));
   const cons = { echoCancellation: false, noiseSuppression: false, autoGainControl: true };
   const chk = (obj, k, label) => h('label', {}, h('input', { type: 'checkbox', checked: obj[k], onchange: (e) => (obj[k] = e.target.checked) }), label);
-  const opts = { wakeLock: false, upload: false };
+  const opts = { wakeLock: false, upload: false, keepDiscarded: true };
   const liveBox = h('div'); const reports = h('div'); const err = h('pre', { style: 'display:none' });
   const name = h('input', { type: 'text', placeholder: 'Test name, e.g. "Pixel 7 · screen off · battery"' });
-  const btnStart = h('button', { class: 'btn', onclick: async () => { btnStart.disabled = true; try { await startRecording({ name: name.value, seg: { ...seg }, constraints: { ...cons }, wakeLock: opts.wakeLock, upload: opts.upload }, { error: (m) => { err.style.display = ''; err.textContent = m; } }); } catch (e) { err.style.display = ''; err.textContent = String(e); btnStart.disabled = false; } update(); } }, 'Start recording');
+  const btnStart = h('button', { class: 'btn', onclick: async () => { btnStart.disabled = true; try { await startRecording({ name: name.value, seg: { ...seg }, constraints: { ...cons }, wakeLock: opts.wakeLock, upload: opts.upload, keepDiscarded: opts.keepDiscarded }, { error: (m) => { err.style.display = ''; err.textContent = m; } }); } catch (e) { err.style.display = ''; err.textContent = String(e); btnStart.disabled = false; } update(); } }, 'Start recording');
   const btnPause = h('button', { class: 'btn sec', onclick: () => { pauseResume(); update(); } }, 'Pause');
   const btnStop = h('button', { class: 'btn danger', onclick: async () => { btnStop.disabled = true; await stopRecording(); update(); loadReports(); } }, 'End session');
 
@@ -225,7 +227,7 @@ export async function render() {
       h('p', { class: 'mut' }, 'Tests PRD §3.1 and §4.1–4.2 on a real phone: continuous capture with the screen locked, voice detection, silence removal, 10–45 s snippets with 0.5 s pre-roll, crash-safe storage, interruptions (take a phone call mid-test), battery, storage and optional upload to Groq during the meeting. Leave it running for 6 h; the report gives PASS/FAIL per criterion.'),
       h('div', { class: 'row' }, name),
       h('details', {}, h('summary', {}, 'Segmentation settings'), h('div', { class: 'row' }, num('pauseSplitMs', 'pause split ms'), num('minSnippetMs', 'min snippet ms'), num('maxSnippetMs', 'max snippet ms'), num('discardSilenceMs', 'silence drop ms'), num('prerollMs', 'pre-roll ms'), num('posThreshold', 'speech prob ≥'), num('negThreshold', 'silence prob <'), num('minSpeechMs', 'min speech ms'))),
-      h('details', {}, h('summary', {}, 'Microphone & behaviour'), h('div', { class: 'row' }, chk(cons, 'echoCancellation', 'echo cancellation'), chk(cons, 'noiseSuppression', 'noise suppression'), chk(cons, 'autoGainControl', 'auto gain'), chk(opts, 'wakeLock', 'keep screen on (not the real test)'))),
+      h('details', {}, h('summary', {}, 'Microphone & behaviour'), h('div', { class: 'row' }, chk(cons, 'echoCancellation', 'echo cancellation'), chk(cons, 'noiseSuppression', 'noise suppression'), chk(cons, 'autoGainControl', 'auto gain'), chk(opts, 'wakeLock', 'keep screen on (not the real test)'), chk(opts, 'keepDiscarded', 'keep discarded clips so you can listen to them (test only)'))),
       h('div', { class: 'row' }, chk(opts, 'upload', 'Upload snippets to Groq during recording'), settings.groqKey ? '' : h('span', { class: 'mut' }, '(add a Groq key in Settings first)')),
       h('div', { class: 'row' }, btnStart, btnPause, btnStop), err, liveBox),
     h('div', { class: 'card' }, h('h2', {}, 'Sessions & reports'), h('p', { class: 'mut' }, 'To test crash recovery: start a session, talk, then swipe the browser away from recent apps (or reboot). Reopen this page; the banner and the session report show what was recovered.'), reports));

@@ -107,6 +107,7 @@ async function onFrame({ frame, idx }) {
   try { p = await S.vad.prob(frame); } catch (e) { p = 0; S.vadErrors++; }
   S.vadMs += performance.now() - t0; S.vadN++;
   if (p >= S.seg.c.posThreshold) S.speechFrames++;
+  if (S.openStart != null) { S.snipMax = Math.max(S.snipMax, p); S.snipSum += p; S.snipN++; }
   S.lastProb = p;
   // frame store for pre-roll and force-split carry
   S.store.push(frame); S.storeBase = g + 1 - S.store.length;
@@ -125,16 +126,16 @@ async function handleEvent(e) {
     S.openStart = e.start;
     const index = S.nextIndex++;
     const meta = { id: `${S.id}:${String(index).padStart(5, '0')}`, sessionId: S.id, index, file: `snip-${String(index).padStart(5, '0')}.wav`, startFrame: e.start, startMs: e.start * FRAME_MS, wallStart: wallAtFrame(e.start), status: 'recording', continuation: !!e.continuation };
-    S.curMeta = meta;
+    S.curMeta = meta; S.snipMax = 0; S.snipSum = 0; S.snipN = 0;
     await put('snippets', meta);
     // frames up to and including the current one that belong to the snippet, except the current one (appended after)
     await S.writer.open(meta, framesFrom(e.start, S.frames - 1));
   } else if (e.type === 'close') {
     const meta = S.curMeta; S.curMeta = null; S.openStart = null;
     const n = S.writer.close((e.end - e.start) * FRAME);
-    if (!e.keep) { S.discarded++; await S.dir.removeEntry(meta.file).catch(() => {}); meta.status = 'discarded'; }
+    if (!e.keep) { S.discarded++; if (!S.keepDiscarded) await S.dir.removeEntry(meta.file).catch(() => {}); meta.status = 'discarded'; meta.kept = !!S.keepDiscarded; }
     else { meta.status = 'saved'; S.saved++; S.speechSavedMs += n / 16; if (S.groq?.enabled) meta.asr = 'pending'; }
-    Object.assign(meta, { endFrame: e.end, durationMs: Math.round(n / 16), reason: e.reason, speechMs: e.speechFrames * FRAME_MS, closedAt: Date.now() });
+    Object.assign(meta, { maxProb: +S.snipMax.toFixed(3), meanProb: S.snipN ? +(S.snipSum / S.snipN).toFixed(3) : 0, endFrame: e.end, durationMs: Math.round(n / 16), reason: e.reason, speechMs: e.speechFrames * FRAME_MS, closedAt: Date.now() });
     await put('snippets', meta);
     if (meta.status === 'saved') pumpUploads();
   }
@@ -183,7 +184,7 @@ self.onmessage = async (e) => {
         frames: 0, expectIdx: null, store: [], storeBase: 0, openStart: null, curMeta: null, nextIndex: prior.length ? Math.max(...prior.map((p) => p.index)) + 1 : 0,
         saved: 0, discarded: 0, speechSavedMs: 0, speechFrames: 0, vadMs: 0, vadN: 0, vadErrors: 0, lastProb: 0,
         anchors: [{ frame: 0, wall: d.at }], resumedAt: d.at, recordingMs: 0, paused: false, stopped: false,
-        groq: d.groq, uploadStats: { requests: 0, done: 0, rateLimited: 0, errors: 0 },
+        groq: d.groq, keepDiscarded: !!d.keepDiscarded, snipMax: 0, snipSum: 0, snipN: 0, uploadStats: { requests: 0, done: 0, rateLimited: 0, errors: 0 },
       };
       d.port.onmessage = (m) => { S.chain = (S.chain || Promise.resolve()).then(() => onFrame(m.data)); };
       S.hbTimer = setInterval(heartbeat, 10000);

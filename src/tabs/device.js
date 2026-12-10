@@ -47,7 +47,7 @@ export async function render() {
     add('CPU cores / device memory', `${navigator.hardwareConcurrency} / ${navigator.deviceMemory ?? '?'} GB`, true, false);
     add('Installed as app (standalone)', matchMedia('(display-mode: standalone)').matches, matchMedia('(display-mode: standalone)').matches, false);
     add('Network', navigator.onLine ? (navigator.connection?.effectiveType || 'online') : 'offline', navigator.onLine, false);
-    await put('results', { id: 'device-' + Date.now(), kind: 'device', t: Date.now(), rows });
+    await put('results', { id: 'device-' + Date.now(), kind: 'T0 device', t: Date.now(), title: `${rows.filter((r) => r.required && !r.ok).length} required check(s) failing`, data: { ua: navigator.userAgent, rows } });
   }
   async function mic(tbody) {
     try {

@@ -59,13 +59,14 @@ export async function render() {
   async function run() {
     if (!settings.groqKey) return log('Add your Groq API key in Settings first.');
     if (!audio) return log('Load an audio file first.');
-    results.replaceChildren(); const rows = [];
+    results.replaceChildren(); const rows = []; const runId = 't2-' + Date.now();
+    const save = () => put('results', { id: runId, kind: 'T2 transcription', t: Date.now(), title: `${audioName}: ${rows.length} mode(s)`, data: { audio: audioName, refs: Object.fromEntries(Object.entries(refs).map(([k, v]) => [k, v.value])), results: rows } });
     for (const m of modes.filter((x) => x.on)) {
       log(`▶ ${m.label}`);
       const r = await runMode(m, audio, settings, log);
       const ref = refs[m.ref].value.trim();
       r.wer = ref ? wer(ref, r.text) : null; r.cer = ref ? cer(ref, r.text) : null;
-      rows.push(r);
+      rows.push(r); await save();
       results.append(h('details', {}, h('summary', {}, `${m.label}: ${r.wer != null ? 'WER ' + pct(r.wer) + ' · CER ' + pct(r.cer) : 'no reference'} · RTF ${r.rtf.toFixed(3)} · ${r.errors.length} errors`), h('pre', {}, r.text)));
     }
     const corsOk = rows.some((r) => r.chunks.length > 0);
@@ -81,7 +82,6 @@ export async function render() {
         h('tr', {}, h('td', {}, 'Throughput fast enough (RTF < 0.2 → 4 h speech in < 1 h)'), h('td', {}, rows.map((r) => r.rtf.toFixed(3)).join(' / ')), h('td', {}, verdict(rows.every((r) => r.rtf < 0.2)))))),
       h('button', { class: 'btn sec', onclick: () => download(`t2-asr-${Date.now()}.json`, JSON.stringify({ audio: audioName, refs: Object.fromEntries(Object.entries(refs).map(([k, v]) => [k, v.value])), results: rows }, null, 1)) }, 'Export results JSON'));
     results.prepend(summary);
-    await put('results', { id: 't2-' + Date.now(), kind: 'asr', audio: audioName, rows: rows.map(({ words, ...r }) => r) });
   }
 
   async function quotaProbe(n) {

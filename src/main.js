@@ -8,6 +8,7 @@ const TABS = [
   ['transcribe', 'T2 Hinglish ASR', () => import('./tabs/transcribe.js')],
   ['diarize', 'T3 Speakers', () => import('./tabs/diarize.js')],
   ['cloud', 'T4 Cloud fallback', () => import('./tabs/cloud.js')],
+  ['results', 'Results', () => import('./tabs/results.js')],
   ['settings', 'Settings', null],
 ];
 

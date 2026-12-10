@@ -2,7 +2,7 @@
 import { h, download, pct, verdict, fmtDur, fmtBytes, statBox } from '../ui.js';
 import { all, put, kv } from '../lib/db.js';
 import { getSettings } from '../settings.js';
-import { agglomerative, centroids, matchEnrolled } from '../lib/cluster.js';
+import { agglomerative, centroids, matchEnrolled, mergeSmallClusters } from '../lib/cluster.js';
 import { der, parseTurns } from '../lib/metrics.js';
 import { assignWords, wordsToBlocks, exportTxt, exportMd, exportJson, fmtClock } from '../lib/assemble.js';
 import { loadSessionAudio, decodeFileTo16k } from '../lib/session-audio.js';
@@ -25,9 +25,9 @@ function call(msg, onProgress) {
 async function battery() { try { const b = await navigator.getBattery(); return { level: b.level, charging: b.charging }; } catch { return null; } }
 
 /** Cluster embeddings and label every local turn. */
-export function labelTurns(res, threshold, enrolled = []) {
+export function labelTurns(res, threshold, enrolled = [], { maxSpeakers = 0, minClusterSec = 8 } = {}) {
   const items = res.items;
-  const labels = agglomerative(items, threshold);
+  const labels = mergeSmallClusters(items, agglomerative(items, threshold, maxSpeakers), minClusterSec);
   const names = {};
   if (enrolled.length && items.length) for (const [ci, m] of Object.entries(matchEnrolled(centroids(items, labels), enrolled))) names['S' + (+ci + 1)] = m.name;
   const key = (w, l) => `${w}:${l}`;
@@ -50,7 +50,7 @@ export function labelTurns(res, threshold, enrolled = []) {
 export async function render() {
   const settings = await getSettings();
   let audio = null, audioName = '', last = null, lastLabel = null, transcript = null;
-  const st = { threshold: 0.5, minEmbSec: 1.0, dtype: 'fp32', threads: crossOriginIsolated ? Math.min(4, Math.max(1, (navigator.hardwareConcurrency || 2) - 1)) : 1, sustainMin: 20, e2eMode: 'v3-hi-prompt' };
+  const st = { threshold: 0.5, minEmbSec: 1.0, dtype: 'fp32', threads: crossOriginIsolated ? Math.min(4, Math.max(1, (navigator.hardwareConcurrency || 2) - 1)) : 1, sustainMin: 20, e2eMode: 'v3-hi-prompt', maxSpeakers: 0, minClusterSec: 8 };
   const enrolled = (await kv.get('voiceProfiles')) || [];
   const logBox = h('pre', {}); const log = (m) => { logBox.textContent += m + '\n'; logBox.scrollTop = 1e9; };
   const info = h('span', { class: 'mut' }, 'No audio loaded'); const out = h('div'); const enrollBox = h('div');
@@ -72,7 +72,7 @@ export async function render() {
   }
   function showResult() {
     if (!last) return;
-    lastLabel = labelTurns(last, st.threshold, enrolled);
+    lastLabel = labelTurns(last, st.threshold, enrolled, { maxSpeakers: st.maxSpeakers || enrolled.length || 0, minClusterSec: st.minClusterSec });
     const r = last, rtf = r.ms / 1000 / r.audioSec;
     const refTurns = parseTurns(ref.value);
     const d = refTurns.length ? der(refTurns, lastLabel.turns) : null;
@@ -90,12 +90,20 @@ export async function render() {
         h('tr', {}, h('td', {}, 'Speaker count matches reference'), h('td', {}, refSpk ? `${spk.length} vs ${refSpk}` : '–'), h('td', {}, verdict(refSpk && spk.length === refSpk, !refSpk))),
         enrolled.length ? h('tr', {}, h('td', {}, 'Enrolled voices matched to clusters'), h('td', {}, JSON.stringify(lastLabel.names)), h('td', {}, verdict(Object.keys(lastLabel.names).length === enrolled.length, true))) : '')),
       h('label', {}, 'Clustering similarity threshold ', h('input', { type: 'range', min: 0.2, max: 0.85, step: 0.01, value: st.threshold, oninput: (e) => { st.threshold = +e.target.value; e.target.nextSibling.textContent = ' ' + st.threshold.toFixed(2); showResult(); } }), ' ' + st.threshold.toFixed(2)),
-      h('p', { class: 'mut' }, 'Move the slider to see how the speaker count and DER change; note the best value for the real build.'),
+      h('div', { class: 'row' },
+        h('label', {}, 'Number of participants (0 = auto) ', h('input', { type: 'number', min: 0, step: 1, value: st.maxSpeakers, onchange: (e) => { st.maxSpeakers = +e.target.value; showResult(); } })),
+        h('label', {}, 'Fold speakers with less than (s) ', h('input', { type: 'number', min: 0, step: 1, value: st.minClusterSec, onchange: (e) => { st.minClusterSec = +e.target.value; showResult(); } }))),
+      h('p', { class: 'mut' }, 'Move the slider to see how the speaker count and DER change. In the real app the participant count comes from the pre-meeting setup. Note the best values for the real build.'),
       timeline(lastLabel.turns, dur, spk), refTurns.length ? h('div', {}, h('span', { class: 'mut' }, 'reference:'), timeline(refTurns, dur, [...new Set(refTurns.map((t) => t.speaker))])) : '',
       r.passes ? h('details', {}, h('summary', {}, 'Sustained-load passes'), h('pre', {}, r.passes.map((p, i) => `pass ${i + 1}: RTF ${p.rtf.toFixed(3)} at +${fmtDur(p.at)}${p.batt ? ` battery ${Math.round(p.batt.level * 100)}%` : ''}`).join('\n'))) : '',
-      h('button', { class: 'btn sec', onclick: () => download(`t3-speakers-${Date.now()}.json`, JSON.stringify({ audio: audioName, settings: st, rtf, der: d, passes: r.passes, speakers: spk.length, turns: lastLabel.turns, ua: navigator.userAgent, cores: navigator.hardwareConcurrency }, null, 1)) }, 'Export results JSON')),
+      h('button', { class: 'btn sec', onclick: () => download(`t3-speakers-${r.startedAt}.json`, JSON.stringify(exportObj(), null, 1)) }, 'Export results JSON')),
       transcript ? transcriptView() : '');
-    put('results', { id: 't3-' + r.startedAt, kind: 'diarization', audio: audioName, rtf, der: d?.der, speakers: spk.length, sustained, drain });
+    function exportObj() {
+      return { audio: audioName, settings: { ...st }, rtf, der: d, sustained, drain, passes: r.passes, speakers: spk.length, turns: lastLabel.turns, reference: ref.value, ua: navigator.userAgent, cores: navigator.hardwareConcurrency,
+        raw: { audioSec: r.audioSec, ms: r.ms, turns: r.turns, items: r.items.map((it) => ({ window: it.window, local: it.local, weight: +it.weight.toFixed(2), emb: Array.from(it.emb, (x) => +x.toFixed(4)) })) },
+        transcript: transcript ? { blocks: transcript.blocks, names: transcript.names } : null };
+    }
+    put('results', { id: 't3-' + r.startedAt, kind: 'T3 speakers', t: Date.now(), title: `${audioName}: ${spk.length} speakers, RTF ${rtf.toFixed(3)}`, data: exportObj() });
   }
   function timeline(turns, dur, spk) {
     return h('div', { class: 'timeline' }, turns.map((t) => h('div', { title: `${t.speaker} ${fmtClock(t.start)}–${fmtClock(t.end)}`, style: `left:${(t.start / dur) * 100}%;width:${Math.max(0.2, ((t.end - t.start) / dur) * 100)}%;background:${COLORS[spk.indexOf(t.speaker) % COLORS.length]}` })));
