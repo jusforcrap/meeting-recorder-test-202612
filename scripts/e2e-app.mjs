@@ -10,13 +10,26 @@ const results = []; const check = (n, ok, d = '') => { results.push(ok); console
 
 const browser = await chromium.launch({ args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', `--use-file-for-fake-audio-capture=${FIX}`, '--autoplay-policy=no-user-gesture-required'] });
 const ctx = await browser.newContext({ permissions: ['microphone', 'clipboard-read', 'clipboard-write'], viewport: { width: 412, height: 860 }, acceptDownloads: true });
-let calls = 0;
+let calls = 0, enCalls = 0, autoCalls = 0, chatCalls = 0;
 await ctx.route('https://api.groq.com/**', async (route) => {
   calls++;
-  if (calls === 2) return route.fulfill({ status: 429, headers: { 'retry-after': '2', 'access-control-allow-origin': '*' }, body: '{"error":{"message":"rate limited"}}' });
-  const w = ['haan', 'toh', 'report', 'kal', 'tak', 'bhej', 'dunga'].map((word, i) => ({ word: `${word}${calls}`, start: 0.6 + i * 0.4, end: 0.95 + i * 0.4 }));
-  const w2 = ['okay', 'thik', 'hai'].map((word, i) => ({ word: `${word}${calls}`, start: 6 + i * 0.4, end: 6.35 + i * 0.4 }));
-  return route.fulfill({ status: 200, contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: JSON.stringify({ text: 'x', words: [...w, ...w2], segments: [] }) });
+  const req = route.request(), url = req.url(), cors = { 'access-control-allow-origin': '*' };
+  if (url.includes('/chat/completions')) { // romanise numbered lines
+    chatCalls++; const lines = JSON.parse(req.postData()).messages[1].content.split('\n');
+    return route.fulfill({ status: 200, contentType: 'application/json', headers: cors, body: JSON.stringify({ choices: [{ message: { content: lines.map((l, i) => `${i + 1}: haan main kal PI bhej dunga`).join('\n') } }] }) });
+  }
+  if (calls === 2) return route.fulfill({ status: 429, headers: { 'retry-after': '2', ...cors }, body: '{"error":{"message":"rate limited"}}' });
+  const body = req.postDataBuffer() || Buffer.alloc(0); const dur = Math.max(1, (body.length - 600) / 32000);
+  const isEn = /name="language"\r\n\r\nen/.test(body.toString('latin1'));
+  if (isEn) {
+    enCalls++;
+    if (enCalls % 3 === 0) return route.fulfill({ status: 200, contentType: 'application/json', headers: cors, body: JSON.stringify({ text: 'I will send you the PI.', words: [{ word: 'I', start: 0.5, end: 0.7 }, { word: 'will', start: 0.7, end: 0.9 }, { word: 'send', start: 0.9, end: 1.2 }], segments: [] }) });
+    const n = Math.ceil(dur * 2.5); const words = Array.from({ length: n }, (_, i) => ({ word: `${['haan', 'toh', 'report', 'kal', 'tak', 'bhej', 'dunga'][i % 7]}${calls}`, start: (i * dur) / n, end: ((i + 0.8) * dur) / n }));
+    return route.fulfill({ status: 200, contentType: 'application/json', headers: cors, body: JSON.stringify({ text: words.map((w) => w.word).join(' '), words, segments: [] }) });
+  }
+  autoCalls++; // automatic language → Devanagari segments
+  const segs = Array.from({ length: Math.max(1, Math.floor(dur / 4)) }, (_, i) => ({ start: i * 4, end: i * 4 + 3.5, text: 'हाँ मैं कल पीआई भेज दूँगा, थोड़ा time दो' }));
+  return route.fulfill({ status: 200, contentType: 'application/json', headers: cors, body: JSON.stringify({ text: segs.map((g) => g.text).join(' '), language: 'hindi', segments: segs }) });
 });
 const page = await ctx.newPage();
 const errs = []; page.on('pageerror', (e) => errs.push(String(e)));
@@ -34,7 +47,7 @@ await page.click('text=● Start recording'); await sleep(3000);
 check('Recording screen opens with live controls', /Recording/.test(await text()) && /End meeting/.test(await text()));
 await sleep(60000);
 const t1 = await text();
-check('Live transcript text appears during the meeting', /haan\d/.test(t1), (t1.match(/(\d+)snippets transcribed/) || [])[0]);
+check('Live transcript text appears during the meeting', /haan\d|bhej dunga/.test(t1), (t1.match(/(\d+)snippets transcribed/) || [])[0]);
 check('Queued placeholders / counters shown', /queued/.test(t1));
 await page.screenshot({ path: `${OUT}/app-live.png`, fullPage: true });
 // phone call: mic muted for 6 s, then the OS takes the mic away entirely and we must re-acquire it
@@ -79,6 +92,19 @@ const target = opts.find((o) => o !== 'Reassign to…' && o !== before && o !== 
 await sel.selectOption({ label: target }); await sleep(2500);
 const after = await page.locator('.feed .who').first().textContent();
 check('One-tap reassign changes the line speaker', after !== before, `${before} → ${after}`);
+// details / diagnostics / fallback
+await page.click('.seg button:has-text("Details")'); await sleep(800);
+const det = await text();
+check('Details tab summarises recording and per-snippet transcription', /speech kept/.test(det) && /words transcribed/.test(det) && /Microphone interrupted/.test(det), (det.match(/Recorded[^·]+·[^·]+·[^·]+·[^\n]*?words transcribed/) || [''])[0]);
+check('Dropped Hindi speech recovered by automatic fallback', /\(fallback\)/.test(det) && autoCalls > 0 && chatCalls > 0, `auto ${autoCalls}, romanise ${chatCalls}`);
+const callsBefore = calls; page.once('dialog', (d) => d.accept());
+await page.click('text=↻ Re-transcribe meeting');
+let again = false; for (let i = 0; i < 45 && !again; i++) { await sleep(2000); again = /Ready/.test(await page.textContent('#view .chip')); }
+check('Re-transcribe reprocesses the meeting from its audio and returns to Ready', again && calls > callsBefore, `${calls - callsBefore} new Groq calls`);
+await page.click('.seg button:has-text("Speakers")'); await sleep(500);
+check('Speaker names survive re-transcription', await page.locator('.spk input').evaluateAll((els) => els.some((e) => e.value === 'Rahul')));
+await page.click('.seg button:has-text("Transcript")'); await sleep(500);
+check('Fallback text appears romanised in the transcript', /haan main kal PI bhej dunga/.test(await text()));
 // export
 await page.click('.seg button:has-text("Export")'); await sleep(500);
 const [dl] = await Promise.all([page.waitForEvent('download'), page.click('button:text-is(".txt")')]);
@@ -86,7 +112,7 @@ const txt = require('fs').readFileSync(await dl.path(), 'utf8');
 check('TXT export format [HH:MM:SS] Name: text', /^\[\d\d:\d\d:\d\d\] [^:]+: .+/m.test(txt), txt.split('\n')[0]);
 const [dj] = await Promise.all([page.waitForEvent('download'), page.click('button:text-is(".json")')]);
 const j = JSON.parse(require('fs').readFileSync(await dj.path(), 'utf8'));
-check('JSON export has speakers and blocks', j.blocks?.length > 0 && j.speakers?.length > 0, `${j.blocks.length} blocks`);
+check('JSON export has speakers, blocks and diagnostics', j.blocks?.length > 0 && j.speakers?.length > 0 && j.diagnostics?.snippets?.length > 0, `${j.blocks.length} blocks, ${j.diagnostics?.snippets?.length} snippets in diagnostics`);
 page.once('dialog', (d) => d.accept());
 await page.click('text=Delete raw audio (keep transcript)'); await sleep(1500);
 check('Raw audio deleted, transcript kept', /Raw audio deleted/.test(await text()));

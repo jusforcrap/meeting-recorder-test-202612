@@ -3,7 +3,7 @@
 import { env, AutoProcessor, AutoModelForAudioFrameClassification, AutoModel } from '@huggingface/transformers';
 import { get, put, all, bySession, update, logEvent } from '../lib/db.js';
 import { sessionDir, readFile } from '../lib/opfs.js';
-import { transcribe } from '../../src/lib/groq.js';
+import { transcribe, GROQ_BASE } from '../../src/lib/groq.js';
 import { decodeWav, encodeWav } from '../../src/lib/wav.js';
 import { decodePowerset, framesToTurns, soloMask } from '../../src/lib/powerset.js';
 import { rebuildSession } from '../lib/assembly.js';
@@ -35,7 +35,9 @@ async function asrStep() {
   let blob; try { blob = await snippetBlob(snippet); } catch (e) { await update('snippets', snippet.id, (s) => { s.asr = 'done'; s.asrError = 'audio missing'; }); return true; }
   const r = await transcribe({ key: cfg.settings.groqKey, blob, filename: snippet.file, model: fmt.model, language: fmt.language, translate: fmt.translate, prompt: fmt.prompt === 'roman' ? cfg.settings.romanPrompt : undefined });
   if (r.ok) {
-    await put('transcripts', { id: snippet.id, snippetId: snippet.id, sessionId: snippet.sessionId, text: r.json.text, words: r.json.words, segments: (r.json.segments || []).map((g) => ({ start: g.start, end: g.end, text: g.text })), language: r.json.language });
+    let tr = { text: r.json.text, words: r.json.words, segments: (r.json.segments || []).map((g) => ({ start: g.start, end: g.end, text: g.text })), language: r.json.language };
+    if (fmt.prompt === 'roman') tr = await romanFallback(tr, blob, snippet);
+    await put('transcripts', { id: snippet.id, snippetId: snippet.id, sessionId: snippet.sessionId, ...tr });
     await update('snippets', snippet.id, (s) => { s.asr = 'done'; });
     status.asrError = ''; dirty.add(snippet.sessionId); return true;
   }
@@ -49,6 +51,36 @@ async function asrStep() {
   }
   logEvent(snippet.sessionId, 'asr_fail', { status: r.status, text: r.text?.slice(0, 200) });
   return false;
+}
+
+const countWords = (t) => (t || '').trim().split(/\s+/).filter(Boolean).length;
+/**
+ * Forcing English on mostly-Hindi audio can make Whisper translate or silently skip speech. If the romanised
+ * result is implausibly short for the snippet's length, re-transcribe with automatic language detection and
+ * romanise that with a Groq LLM (segment by segment, so timestamps for speaker alignment are kept).
+ */
+async function romanFallback(tr, blob, snippet) {
+  const sec = (snippet.durationMs || 0) / 1000, words = countWords(tr.text);
+  if (sec < 4 || words / sec >= cfg.settings.minWordsPerSec) return tr;
+  const r2 = await transcribe({ key: cfg.settings.groqKey, blob, filename: snippet.file, model: 'whisper-large-v3' });
+  if (!r2.ok) return { ...tr, fallback: 'failed:' + r2.status };
+  const segs = (r2.json.segments || []).map((g) => ({ start: g.start, end: g.end, text: g.text.trim() })).filter((g) => g.text);
+  if (countWords(r2.json.text) <= words * 1.2 || !segs.length) return { ...tr, fallback: 'no-better' };
+  let out = segs;
+  if (/[\u0900-\u097F]/.test(r2.json.text)) { // Devanagari → romanise, one numbered line per segment
+    const body = segs.map((g, i) => `${i + 1}: ${g.text}`).join('\n');
+    const sys = 'Convert each numbered line of this Hindi/Hinglish meeting transcript into Romanised Hinglish, the way Indians type Hindi in Latin letters (e.g. "मैं कल भेज दूँगा" -> "main kal bhej dunga"). Keep English words in normal spelling. Do not translate, summarise or merge lines. Keep the same numbering, one line per number, nothing else.';
+    try {
+      const res = await fetch(`${GROQ_BASE}/chat/completions`, { method: 'POST', headers: { Authorization: `Bearer ${cfg.settings.groqKey}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model: cfg.settings.llmModel, temperature: 0, messages: [{ role: 'system', content: sys }, { role: 'user', content: body }] }) });
+      if (res.ok) {
+        const txt = (await res.json()).choices?.[0]?.message?.content || ''; const map = {};
+        for (const line of txt.split('\n')) { const m = /^\s*(\d+)\s*[:.)-]\s*(.*)$/.exec(line); if (m) map[+m[1]] = m[2].trim(); }
+        out = segs.map((g, i) => ({ ...g, text: map[i + 1] || g.text }));
+      }
+    } catch {}
+  }
+  logEvent(snippet.sessionId, 'asr_fallback', { snippet: snippet.index, wordsBefore: words, wordsAfter: countWords(out.map((g) => g.text).join(' ')) });
+  return { text: out.map((g) => g.text).join(' '), words: null, segments: out, language: r2.json.language, fallback: 'auto+romanised', firstPass: tr.text };
 }
 
 // ---------------- speaker detection ----------------

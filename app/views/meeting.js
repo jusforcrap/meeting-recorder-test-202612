@@ -23,8 +23,10 @@ export async function render(sid) {
     const snippets = (await bySession('snippets', sid)).sort((a, b) => a.index - b.index);
     const speakers = (await bySession('speakers', sid)).sort((a, b) => b.sec - a.sec);
     const blocks = (await get('blocks', sid))?.blocks || [];
+    const transcripts = new Map((await bySession('transcripts', sid)).map((t) => [t.snippetId, t]));
+    const events = (await bySession('events', sid)).sort((a, b) => a.t - b.t);
     const order = [...speakers].sort((a, b) => +a.id.slice(1) - +b.id.slice(1));
-    return { sess, snippets, speakers, blocks, color: (id) => COLORS[Math.max(0, order.findIndex((s) => s.id === id)) % COLORS.length] };
+    return { sess, snippets, speakers, blocks, transcripts, events, color: (id) => COLORS[Math.max(0, order.findIndex((s) => s.id === id)) % COLORS.length] };
   }
   const nameOf = (id) => { if (id === 'pending') return data.sess.status === 'ready' ? 'Unknown' : '…'; const s = data.speakers.find((x) => x.id === id); return s?.name || (id?.startsWith('S') && id !== 'S?' ? 'Speaker ' + id.slice(1) : 'Unknown'); };
 
@@ -66,7 +68,7 @@ export async function render(sid) {
     if (live && saved.length > diarized) els.push(h('p', { class: 'mut' }, `Speaker detection: ${diarized}/${saved.length} snippets (labels are provisional until the meeting ends).`));
     if (issues.length) els.push(...issues.map((t) => h('p', { class: 'warn' }, t)));
     if (sess.status === 'processing' && ps.diar === 'models-unavailable') els.push(h('button', { class: 'btn sec', onclick: async () => { for (const sn of data.snippets.filter((x) => x.status === 'saved' && x.diar !== 'done')) await update('snippets', sn.id, (x) => { x.diar = 'done'; x.diarError = 'skipped'; }); pipeline.postMessage({ type: 'rebuild', sessionId: sid }); refresh(); } }, 'Finish without speaker labels'));
-    els.push(h('div', { class: 'seg', style: 'margin-top:12px' }, ['transcript', 'speakers', 'export'].map((t) => h('button', { class: tab === t ? 'on' : '', onclick: () => { tab = t; drawBody(true); drawTop(); } }, t[0].toUpperCase() + t.slice(1)))));
+    els.push(h('div', { class: 'seg', style: 'margin-top:12px' }, ['transcript', 'speakers', 'details', 'export'].map((t) => h('button', { class: tab === t ? 'on' : '', onclick: () => { tab = t; drawBody(true); drawTop(); } }, t[0].toUpperCase() + t.slice(1)))));
     top.replaceChildren(h('div', { class: 'card' }, els));
   }
 
@@ -114,11 +116,53 @@ export async function render(sid) {
         speakers.length > 1 ? h('select', { onchange: async (e) => { if (!e.target.value) return; await update('sessions', sid, (x) => { x.merges ||= {}; x.merges[sp.id] = e.target.value; }); await del('speakers', `${sid}:${sp.id}`); await rebuildSession(sid, { final: data.sess.status === 'ready' }); refresh(true); } },
           h('option', { value: '' }, 'Merge into…'), speakers.filter((o) => o.id !== sp.id).map((o) => h('option', { value: o.id }, nameOf(o.id)))) : '')));
   }
+  function diagnostics() {
+    const { snippets, transcripts, events, sess } = data;
+    const words = (t) => (t?.text || '').trim().split(/\s+/).filter(Boolean).length;
+    const interruptions = []; let muteAt = null;
+    for (const e of events) {
+      if (e.type === 'mic_muted' || e.type === 'mic_lost') muteAt ??= e.t;
+      if ((e.type === 'mic_unmuted' || e.type === 'mic_reacquired') && muteAt) { interruptions.push({ from: muteAt, to: e.t }); muteAt = null; }
+    }
+    if (muteAt) interruptions.push({ from: muteAt, to: sess.endedAt || Date.now(), unresolved: true });
+    const saved = snippets.filter((x) => x.status === 'saved');
+    return {
+      recordedMs: sess.recordedMs, speechKeptMs: saved.reduce((a, x) => a + (x.durationMs || 0), 0), saved: saved.length, discarded: snippets.filter((x) => x.status === 'discarded').length,
+      wordsTotal: saved.reduce((a, x) => a + words(transcripts.get(x.id)), 0), interruptions, crashes: events.filter((e) => e.type === 'recovered_after_crash').length,
+      fallbacks: [...transcripts.values()].filter((t) => t.fallback === 'auto+romanised').length,
+      snippets: snippets.map((x) => { const t = transcripts.get(x.id); return { index: x.index + 1, time: clock(x.wallStart), durationSec: Math.round((x.durationMs || 0) / 100) / 10, status: x.status, reason: x.reason, asr: x.asr, asrError: x.asrError, words: t ? words(t) : null, fallback: t?.fallback, firstPass: t?.firstPass }; }),
+    };
+  }
+  function drawDetails() {
+    const d = diagnostics(), sess = data.sess;
+    const lowText = d.snippets.filter((x) => x.status === 'saved' && x.words != null && x.durationSec > 4 && x.words / x.durationSec < 0.8);
+    const dir = sessionDir(sid);
+    return h('div', {},
+      h('p', {}, `Recorded ${fmtDur(d.recordedMs)} · speech kept ${fmtDur(d.speechKeptMs)} in ${d.saved} snippet(s) · ${d.discarded} discarded as noise · ${d.wordsTotal} words transcribed`),
+      d.interruptions.length ? h('p', { class: 'warn' }, `Microphone interrupted ${d.interruptions.length}× (phone call or another app using the mic): ` + d.interruptions.map((i) => `${clock(i.from)}–${i.unresolved ? 'end' : clock(i.to)}`).join(', ') + '. Android does not let apps record during phone calls.') : '',
+      d.crashes ? h('p', { class: 'warn' }, `The app was closed or crashed ${d.crashes}× during recording.`) : '',
+      d.speechKeptMs < (d.recordedMs || 0) * 0.15 && d.recordedMs > 60000 ? h('p', { class: 'warn' }, 'Very little speech was detected. If people were talking, lower "Speech sensitivity" in Settings, or place the phone closer.') : '',
+      lowText.length ? h('p', { class: 'warn' }, `${lowText.length} snippet(s) have far fewer words than their length suggests. Re-transcribe to try the automatic fallback.`) : '',
+      d.fallbacks ? h('p', { class: 'mut' }, `${d.fallbacks} snippet(s) were re-transcribed automatically because the first pass dropped speech.`) : '',
+      h('div', { class: 'row' }, h('button', { class: 'btn sec', disabled: sess.audioDeleted || R?.id === sid, onclick: async (e) => {
+        if (!confirm('Transcribe this meeting again from its audio? Speaker names you typed are kept.')) return;
+        e.target.disabled = true;
+        for (const sn of data.snippets.filter((x) => x.status === 'saved')) { await update('snippets', sn.id, (x) => { x.asr = 'pending'; delete x.asrError; delete x.asrAttempts; delete x.asrRetryAt; }); await del('transcripts', sn.id); }
+        if (sess.status !== 'recording') await update('sessions', sid, (x) => { x.status = 'processing'; });
+        new BroadcastChannel('mr-pipeline').postMessage({ type: 'snippet', sessionId: sid }); pipeline.postMessage({ type: 'rebuild', sessionId: sid }); tab = 'transcript'; refresh(true);
+      } }, '↻ Re-transcribe meeting'), sess.audioDeleted ? h('span', { class: 'mut' }, 'Raw audio was deleted.') : ''),
+      h('table', {}, h('thead', {}, h('tr', {}, ['#', 'Time', 'Length', 'Status', 'Words', ''].map((x) => h('th', {}, x)))),
+        h('tbody', {}, d.snippets.map((x) => h('tr', {},
+          h('td', {}, x.index), h('td', {}, x.time), h('td', {}, x.durationSec + ' s'),
+          h('td', {}, x.status === 'saved' ? (x.asr === 'done' ? (x.asrError ? h('span', { class: 'fail' }, 'failed: ' + x.asrError) : 'transcribed' + (x.fallback === 'auto+romanised' ? ' (fallback)' : '')) : 'queued') : x.status === 'discarded' ? h('span', { class: 'mut' }, 'discarded (noise)') : x.status),
+          h('td', {}, x.words ?? '–'),
+          h('td', {}, x.status === 'saved' && !sess.audioDeleted ? h('button', { class: 'btn sec', onclick: async (e) => { try { const sn = data.snippets.find((y) => y.index === x.index - 1); const f = await (await (await dir).getFileHandle(sn.file)).getFile(); const a = new Audio(URL.createObjectURL(f)); a.play(); e.target.textContent = '■'; a.onended = () => (e.target.textContent = '▶'); } catch { e.target.textContent = '–'; } } }, '▶') : ''))))));
+  }
   function exportText() { return data.blocks.map((b) => `[${clock(b.start)}] ${nameOf(b.speakerId)}: ${b.text}`).join('\n'); }
   function drawExport() {
     const { sess } = data; const base = sess.title.replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '_') || 'meeting';
     const md = () => `# ${sess.title}\n\n${new Date(sess.startedAt).toLocaleString()} · ${fmtDur(sess.recordedMs)}\n\n` + data.blocks.map((b) => `**${nameOf(b.speakerId)}** \`${clock(b.start)}\`  \n${b.text}\n`).join('\n');
-    const json = () => JSON.stringify({ title: sess.title, startedAt: new Date(sess.startedAt).toISOString(), durationMs: sess.recordedMs, outputFormat: sess.outputFormat, participants: sess.participants?.map((p) => p.name), speakers: data.speakers.map((s) => ({ id: s.id, name: nameOf(s.id), speechSec: Math.round(s.sec || 0) })), blocks: data.blocks.map((b) => ({ time: new Date(b.start).toISOString(), speaker: nameOf(b.speakerId), speakerId: b.speakerId, text: b.text })) }, null, 2);
+    const json = () => JSON.stringify({ title: sess.title, startedAt: new Date(sess.startedAt).toISOString(), durationMs: sess.recordedMs, outputFormat: sess.outputFormat, participants: sess.participants?.map((p) => p.name), speakers: data.speakers.map((s) => ({ id: s.id, name: nameOf(s.id), speechSec: Math.round(s.sec || 0) })), blocks: data.blocks.map((b) => ({ time: new Date(b.start).toISOString(), speaker: nameOf(b.speakerId), speakerId: b.speakerId, text: b.text })), diagnostics: diagnostics() }, null, 2);
     const ready = sess.status === 'ready';
     return h('div', {},
       !ready ? h('p', { class: 'warn' }, 'Processing is not finished yet; exports contain what is ready so far.') : '',
@@ -137,7 +181,7 @@ export async function render(sid) {
   function drawBody(force) {
     if (!force && root.contains(document.activeElement) && /INPUT|SELECT/.test(document.activeElement.tagName)) return; // don't disturb typing
     const nearBottom = window.innerHeight + window.scrollY >= document.body.scrollHeight - 80;
-    const content = tab === 'transcript' ? drawTranscript() : tab === 'speakers' ? drawSpeakers() : drawExport();
+    const content = tab === 'transcript' ? drawTranscript() : tab === 'speakers' ? drawSpeakers() : tab === 'details' ? drawDetails() : drawExport();
     body.replaceChildren(h('div', { class: 'card' }, content));
     if (tab === 'transcript' && R?.id === sid && nearBottom && autoscroll) window.scrollTo(0, document.body.scrollHeight);
   }
