@@ -2,15 +2,17 @@
 
 **Live app:** https://jusforcrap.github.io/meeting-recorder-test-202612/ (Phase 0 test kit: `/testkit/`)
 
-A PWA for Android Chrome that records long in-person meetings, removes silence, transcribes Hinglish through Groq's free Whisper tier, and labels speakers on the phone. Built from the PRD v1 and the Phase 0 results.
+A PWA for Android Chrome that records long in-person meetings, removes silence, transcribes any language (built for Hinglish and other Indian languages) through Groq's free Whisper tier, and labels speakers on the phone. Built from the PRD v1 and the Phase 0 results.
 
 ## Using it
 1. Open the link in Chrome on Android → ⋮ → **Add to Home screen** (install it: it keeps storage safer and behaves better in the background).
 2. **Settings** → paste a free Groq API key (console.groq.com). Stored only on the phone.
-3. **+ New meeting** → optional title and participants (the count helps speaker detection), an optional 8 s **voice sample** per person (reused in later meetings), and a transcript language:
-   - **Romanised Hinglish** (default): Whisper large-v3, English mode with a Hinglish prompt
-   - **Devanagari + English**: Whisper large-v3, automatic language
-   - **English translation**: Whisper translate
+3. **+ New meeting** → optional title and participants (the count helps speaker detection), an optional 8 s **voice sample** per person (reused in later meetings), the **language spoken** (Auto-detect by default, any Whisper language) and a **transcript style**:
+   - **Romanised** (default): the language in Latin letters. Hindi uses Whisper's English mode with a Hinglish prompt; other languages are transcribed natively and converted by a Groq LLM (whichever chat model Groq currently offers, Qwen preferred).
+   - **Original script** (+ English words): Whisper large-v3 in the meeting's language
+   - **Translated to English**: Whisper translate (works from any language)
+
+   With Auto-detect, each meeting locks to the language most of its speech is detected as (≥ 30 s of non-English speech, ≥ 60 % share). Snippets detected as another non-English language are redone in that language. English is never forced. **⬆ Import a recording** runs an existing audio file (call recording, voice note) through the same pipeline.
 4. **Start recording.** You can lock the screen. Live counters show elapsed time, speech captured, snippets transcribed and queued, with text appearing as snippets are transcribed. Speaker labels are provisional during the meeting.
 5. **End meeting.** Remaining snippets are processed and speakers are finalised (keep the app open until the meeting shows **Ready**).
 6. **Speakers** tab: play a clip per speaker, type names (every line updates), merge duplicates. Tap a name on any line to reassign it.

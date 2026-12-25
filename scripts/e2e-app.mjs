@@ -12,6 +12,7 @@ const browser = await chromium.launch({ args: ['--use-fake-ui-for-media-stream',
 const ctx = await browser.newContext({ permissions: ['microphone', 'clipboard-read', 'clipboard-write'], viewport: { width: 412, height: 860 }, acceptDownloads: true });
 let calls = 0, enCalls = 0, autoCalls = 0, chatCalls = 0;
 await ctx.route('https://api.groq.com/**', async (route) => {
+  if (route.request().url().endsWith('/models')) return route.fulfill({ status: 200, contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: JSON.stringify({ data: [{ id: 'whisper-large-v3' }, { id: 'qwen/qwen3.8-27b' }] }) });
   calls++;
   const req = route.request(), url = req.url(), cors = { 'access-control-allow-origin': '*' };
   if (url.includes('/chat/completions')) { // romanise numbered lines
@@ -27,9 +28,11 @@ await ctx.route('https://api.groq.com/**', async (route) => {
     const n = Math.ceil(dur * 2.5); const words = Array.from({ length: n }, (_, i) => ({ word: `${['haan', 'toh', 'report', 'kal', 'tak', 'bhej', 'dunga'][i % 7]}${calls}`, start: (i * dur) / n, end: ((i + 0.8) * dur) / n }));
     return route.fulfill({ status: 200, contentType: 'application/json', headers: cors, body: JSON.stringify({ text: words.map((w) => w.word).join(' '), words, segments: [] }) });
   }
-  autoCalls++; // automatic language → Devanagari segments
+  const forced = /name="language"\r\n\r\n(\w+)/.exec(body.toString('latin1'))?.[1];
+  if (!forced) autoCalls++; // automatic language → Devanagari segments; every 5th detection is wrongly "tamil", as seen on real calls
+  const detected = forced ? 'hindi' : autoCalls % 5 === 2 ? 'tamil' : 'hindi';
   const segs = Array.from({ length: Math.max(1, Math.floor(dur / 4)) }, (_, i) => ({ start: i * 4, end: i * 4 + 3.5, text: 'हाँ मैं कल पीआई भेज दूँगा, थोड़ा time दो' }));
-  return route.fulfill({ status: 200, contentType: 'application/json', headers: cors, body: JSON.stringify({ text: segs.map((g) => g.text).join(' '), language: 'hindi', segments: segs }) });
+  return route.fulfill({ status: 200, contentType: 'application/json', headers: cors, body: JSON.stringify({ text: segs.map((g) => g.text).join(' '), language: detected, segments: segs }) });
 });
 const page = await ctx.newPage();
 const errs = []; page.on('pageerror', (e) => errs.push(String(e)));
@@ -41,6 +44,7 @@ await page.goto(BASE + '?mockdiar=1#/settings'); await sleep(800);
 await page.fill('input[type=password]', 'gsk_dummy'); await page.press('input[type=password]', 'Tab'); await sleep(500);
 await page.goto(BASE + '?mockdiar=1#/new'); await sleep(800);
 await page.fill('input[placeholder^="Meeting title"]', 'Quarterly review');
+await page.selectOption('select.full', 'hi');
 for (const n of ['Rahul', 'Priya']) { await page.click('text=+ Add participant'); await page.locator('.spk input[placeholder=Name]').last().fill(n); }
 await page.screenshot({ path: `${OUT}/app-setup.png`, fullPage: true });
 await page.click('text=● Start recording'); await sleep(3000);
@@ -134,6 +138,27 @@ await page.goto(BASE + '?mockdiar=1#/'); await sleep(1000);
 check('Interrupted-banner cleared once meeting finished', !/Recording was interrupted/.test(await page.textContent('#banner')));
 check('Home lists the meeting as Ready with participants', /Quarterly review/.test(await text()) && /Ready/.test(await text()) && /Rahul, Priya/.test(await text()));
 await page.screenshot({ path: `${OUT}/app-home.png`, fullPage: true });
+// import a recording (language auto, original script)
+await page.goto(BASE + '?mockdiar=1#/new'); await sleep(800);
+await page.fill('input[placeholder^="Meeting title"]', 'Imported call');
+await page.click('label:has-text("Original script")');
+await page.setInputFiles('input[type=file]', FIX); 
+for (let i = 0; i < 60 && !/#\/m\//.test(page.url()); i++) await sleep(1000);
+const iid = page.url().split('/').pop();
+let iready = false; for (let i = 0; i < 90 && !iready; i++) { await sleep(2000); iready = /Ready/.test(await page.textContent('#view .chip').catch(() => '')); }
+const isess = await page.evaluate(async (sid) => { const db = await new Promise((r) => { const q = indexedDB.open('meeting-recorder'); q.onsuccess = () => r(q.result); }); const get = (st) => new Promise((r) => { const q = db.transaction(st).objectStore(st).getAll(); q.onsuccess = () => r(q.result); });
+  const s = (await get('sessions')).find((x) => x.id === sid); const tr = (await get('transcripts')).filter((x) => x.sessionId === sid); const ev = (await get('events')).filter((e) => e.sessionId === sid).map((e) => e.type);
+  return { status: s.status, recordedMs: s.recordedMs, speechMs: s.speechMs, lang: s.lockedLanguage, fullParts: s.fullParts, redone: tr.filter((t) => t.redoneAs).length, wrong: tr.filter((t) => t.detected && t.detected !== 'hi').length, n: tr.length, ev }; }, iid);
+check('Import a recording → snippets → transcript → Ready', iready && isess.n >= 3 && Math.abs(isess.recordedMs / 1000 - 130.7) < 2, `${isess.n} snippets, ${(isess.recordedMs / 1000).toFixed(1)} s file, ${(isess.speechMs / 1000).toFixed(1)} s speech`);
+await page.click('.seg button:has-text("Details")'); await sleep(1000);
+const idet = await text();
+check('Language auto-detected and locked for the meeting', isess.lang === 'hi' && /Language: Hindi \(detected\)/.test(idet), `locked ${isess.lang} · ` + (idet.match(/Language:.{0,40}/) || [idet.slice(0, 120)])[0]);
+check('Snippets mis-detected as another language are redone in the meeting language', isess.wrong === 0 || isess.redone > 0, `${isess.redone} redone, ${isess.wrong} left wrong`);
+await page.click('.seg button:has-text("Transcript")'); await sleep(600);
+check('Original-script transcript (no romanising)', /[\u0900-\u097F]/.test(await text()));
+await page.click('.seg button:has-text("Export")'); await sleep(500);
+const [di] = await Promise.all([page.waitForEvent('download'), page.click('text=⬇ Download full recording')]);
+check('Imported file kept as the full recording', /Imported_call_full\.wav$/.test(di.suggestedFilename()) && require('fs').statSync(await di.path()).size === require('fs').statSync(FIX).size, di.suggestedFilename());
 check('No uncaught page errors', errs.length === 0, errs.slice(0, 3).join(' | '));
 console.log(`Groq calls: ${calls}\n${results.filter(Boolean).length}/${results.length} checks passed`);
 await browser.close(); process.exit(results.every(Boolean) ? 0 : 1);

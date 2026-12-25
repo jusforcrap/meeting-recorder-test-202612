@@ -9,6 +9,8 @@ import { sessionDir, removeSessionAudio, removeSessionAll } from '../lib/opfs.js
 import { decodeWav, encodeWav, wavHeader } from '../../src/lib/wav.js';
 import { fmtBytes } from '../../src/ui.js';
 import { STATUS } from './home.js';
+import { LANGUAGES, nameOf as langName, meetingLanguage } from '../lib/language.js';
+import { OUTPUT_FORMATS } from '../lib/settings.js';
 
 const COLORS = ['#1a73e8', '#e8710a', '#188038', '#d93025', '#9334e6', '#12b5cb', '#b06000', '#e52592', '#5f6368', '#7cb342'];
 const clock = (ms) => new Date(ms).toTimeString().slice(0, 8);
@@ -131,7 +133,8 @@ export async function render(sid) {
       recordedMs: sess.recordedMs, speechKeptMs: saved.reduce((a, x) => a + (x.durationMs || 0), 0), saved: saved.length, discarded: snippets.filter((x) => x.status === 'discarded').length,
       wordsTotal: saved.reduce((a, x) => a + words(transcripts.get(x.id)), 0), interruptions, crashes: events.filter((e) => e.type === 'recovered_after_crash').length,
       fallbacks: [...transcripts.values()].filter((t) => t.fallback === 'auto+romanised').length,
-      snippets: snippets.map((x) => { const t = transcripts.get(x.id); return { index: x.index + 1, time: clock(x.wallStart), durationSec: Math.round((x.durationMs || 0) / 100) / 10, status: x.status, reason: x.reason, asr: x.asr, asrError: x.asrError, words: t ? words(t) : null, fallback: t?.fallback, firstPass: t?.firstPass }; }),
+      snippets: snippets.map((x) => { const t = transcripts.get(x.id); return { index: x.index + 1, time: clock(x.wallStart), durationSec: Math.round((x.durationMs || 0) / 100) / 10, status: x.status, reason: x.reason, asr: x.asr, asrError: x.asrError, words: t ? words(t) : null, fallback: t?.fallback, firstPass: t?.firstPass, language: t?.detected ?? t?.language, redoneAs: t?.redoneAs, romanised: t?.romanised }; }),
+      language: sess.language || 'auto', lockedLanguage: sess.lockedLanguage || null, outputFormat: sess.outputFormat,
     };
   }
   function drawDetails() {
@@ -145,17 +148,25 @@ export async function render(sid) {
       d.speechKeptMs < (d.recordedMs || 0) * 0.15 && d.recordedMs > 60000 ? h('p', { class: 'warn' }, 'Very little speech was detected. If people were talking, lower "Speech sensitivity" in Settings, or place the phone closer.') : '',
       lowText.length ? h('p', { class: 'warn' }, `${lowText.length} snippet(s) have far fewer words than their length suggests. Re-transcribe to try the automatic fallback.`) : '',
       d.fallbacks ? h('p', { class: 'mut' }, `${d.fallbacks} snippet(s) were re-transcribed automatically because the first pass dropped speech.`) : '',
+      h('p', {}, 'Language: ', h('b', {}, meetingLanguage(sess) ? langName(meetingLanguage(sess)) + (sess.language && sess.language !== 'auto' ? ' (chosen)' : ' (detected)') : sess.outputFormat === 'english' ? 'any (translated to English)' : 'detecting…'),
+        ' · Style: ', (OUTPUT_FORMATS[sess.outputFormat]?.label || sess.outputFormat).split(' (')[0]),
+      h('div', { class: 'row' },
+        h('select', { id: 'rt-lang' }, LANGUAGES.map(([k, v]) => h('option', { value: k, selected: k === (sess.language || 'auto') }, v))),
+        h('select', { id: 'rt-fmt' }, Object.entries(OUTPUT_FORMATS).map(([k, v]) => h('option', { value: k, selected: k === sess.outputFormat }, v.label.split(' (')[0])))),
       h('div', { class: 'row' }, h('button', { class: 'btn sec', disabled: sess.audioDeleted || R?.id === sid, onclick: async (e) => {
-        if (!confirm('Transcribe this meeting again from its audio? Speaker names you typed are kept.')) return;
+        if (!confirm('Transcribe this meeting again from its audio, with the language and style chosen above? Speaker names you typed are kept.')) return;
         e.target.disabled = true;
+        const lang = document.getElementById('rt-lang').value, fmt = document.getElementById('rt-fmt').value;
+        await update('sessions', sid, (x) => { x.language = lang; x.outputFormat = fmt; delete x.lockedLanguage; });
         for (const sn of data.snippets.filter((x) => x.status === 'saved')) { await update('snippets', sn.id, (x) => { x.asr = 'pending'; delete x.asrError; delete x.asrAttempts; delete x.asrRetryAt; }); await del('transcripts', sn.id); }
         if (sess.status !== 'recording') await update('sessions', sid, (x) => { x.status = 'processing'; });
         new BroadcastChannel('mr-pipeline').postMessage({ type: 'snippet', sessionId: sid }); pipeline.postMessage({ type: 'rebuild', sessionId: sid }); tab = 'transcript'; refresh(true);
       } }, '↻ Re-transcribe meeting'), sess.audioDeleted ? h('span', { class: 'mut' }, 'Raw audio was deleted.') : ''),
-      h('table', {}, h('thead', {}, h('tr', {}, ['#', 'Time', 'Length', 'Status', 'Words', ''].map((x) => h('th', {}, x)))),
+      h('table', {}, h('thead', {}, h('tr', {}, ['#', 'Time', 'Length', 'Status', 'Lang', 'Words', ''].map((x) => h('th', {}, x)))),
         h('tbody', {}, d.snippets.map((x) => h('tr', {},
           h('td', {}, x.index), h('td', {}, x.time), h('td', {}, x.durationSec + ' s'),
           h('td', {}, x.status === 'saved' ? (x.asr === 'done' ? (x.asrError ? h('span', { class: 'fail' }, 'failed: ' + x.asrError) : 'transcribed' + (x.fallback === 'auto+romanised' ? ' (fallback)' : '')) : 'queued') : x.status === 'discarded' ? h('span', { class: 'mut' }, 'discarded (noise)') : x.status),
+          h('td', {}, x.language ? (x.redoneAs ? `${x.language}→${x.redoneAs}` : String(x.language).slice(0, 10)) : '–'),
           h('td', {}, x.words ?? '–'),
           h('td', {}, x.status === 'saved' && !sess.audioDeleted ? h('button', { class: 'btn sec', onclick: async (e) => { try { const sn = data.snippets.find((y) => y.index === x.index - 1); const f = await (await (await dir).getFileHandle(sn.file)).getFile(); const a = new Audio(URL.createObjectURL(f)); a.play(); e.target.textContent = '■'; a.onended = () => (e.target.textContent = '▶'); } catch { e.target.textContent = '–'; } } }, '▶') : ''))))));
   }

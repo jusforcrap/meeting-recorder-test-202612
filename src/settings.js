@@ -2,7 +2,7 @@ import { kv } from './lib/db.js';
 export const DEFAULTS = {
   groqKey: '', asrModel: 'whisper-large-v3', asrLanguage: 'hi',
   asrPrompt: 'Yeh ek office meeting hai jisme Hindi aur English mix hai. Okay, so let us discuss the agenda. हम कल तक report भेज देंगे।',
-  llmModel: 'llama-3.3-70b-versatile', cloudUrl: '',
+  llmModel: 'qwen/qwen3.8-27b', cloudUrl: '',
   segModel: 'onnx-community/pyannote-segmentation-3.0', embModel: 'onnx-community/wespeaker-voxceleb-resnet34-LM',
 };
 let cache = null;

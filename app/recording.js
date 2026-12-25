@@ -2,17 +2,20 @@
 import { put, get, all, update, logEvent } from './lib/db.js';
 import { getSettings, segConfig } from './lib/settings.js';
 import { ASSET_BASE } from '../src/ui.js';
+import { sessionDir } from './lib/opfs.js';
+import { decodeFileTo16k } from '../src/lib/session-audio.js';
 
 export let R = null; // current recording
+const importing = new Set();
 const listeners = new Set();
 export const onRecordingChange = (fn) => (listeners.add(fn), () => listeners.delete(fn));
 const emit = () => listeners.forEach((f) => f(R));
 const ping = new BroadcastChannel('mr-pipeline');
 
-export async function createSession({ title, participants, outputFormat }) {
+export async function createSession({ title, participants, outputFormat, language, startedAt }) {
   const s = await getSettings();
   const id = 'm' + Date.now().toString(36);
-  await put('sessions', { id, title: title || 'Meeting ' + new Date().toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }), startedAt: Date.now(), status: 'new', participants, outputFormat: outputFormat || s.outputFormat, speakerSettings: { threshold: s.speakerThreshold, minSec: s.minSpeakerSec }, overrides: {}, merges: {}, speechMs: 0, recordedMs: 0 });
+  await put('sessions', { id, title: title || 'Meeting ' + new Date().toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }), startedAt: startedAt || Date.now(), status: 'new', participants, outputFormat: outputFormat || s.outputFormat, language: language || s.language || 'auto', speakerSettings: { threshold: s.speakerThreshold, minSec: s.minSpeakerSec }, overrides: {}, merges: {}, speechMs: 0, recordedMs: 0 });
   return id;
 }
 
@@ -96,9 +99,36 @@ export async function stopRecording() {
   ping.postMessage({ type: 'session-ended', sessionId: r.id }); emit();
 }
 
+/**
+ * Import an existing recording (e.g. a phone-call file): it goes through the same speech detection, snippets,
+ * transcription and speaker steps as a live meeting. The original file is kept as the meeting's full recording.
+ */
+export async function importRecording({ file, title, participants, outputFormat, language, onProgress = () => {} }) {
+  onProgress('Reading the file…');
+  const samples = await decodeFileTo16k(file);
+  const durMs = Math.round(samples.length / 16);
+  const startedAt = file.lastModified > durMs ? file.lastModified - durMs : Date.now() - durMs;
+  const id = await createSession({ title: title || file.name.replace(/\.[^.]+$/, ''), participants, outputFormat, language, startedAt });
+  importing.add(id);
+  const ext = (/\.([a-z0-9]{1,5})$/i.exec(file.name)?.[1] || 'audio').toLowerCase(), name = `full-import.${ext}`;
+  const w = await (await (await sessionDir(id)).getFileHandle(name, { create: true })).createWritable(); await w.write(file); await w.close();
+  await update('sessions', id, (x) => { x.status = 'importing'; x.imported = file.name; x.recordingStartedAt = startedAt; x.fullParts = [{ file: name, mime: file.type, startedAt }]; });
+  const s = await getSettings();
+  const worker = new Worker(new URL('./workers/recorder.worker.js', import.meta.url), { type: 'module' });
+  try {
+    await new Promise((res, rej) => {
+      worker.onmessage = (e) => { const d = e.data; if (d.type === 'progress') onProgress(`Finding speech… ${Math.round(d.done * 100)} %`); if (d.type === 'imported') res(d); if (d.type === 'error') rej(new Error(d.error)); };
+      worker.postMessage({ type: 'import', sessionId: id, at: startedAt, base: ASSET_BASE, segConfig: segConfig(s), samples });
+    });
+  } finally { worker.terminate(); importing.delete(id); }
+  await update('sessions', id, (x) => { x.status = 'processing'; x.endedAt = startedAt + durMs; });
+  ping.postMessage({ type: 'session-ended', sessionId: id });
+  return id;
+}
+
 /** On app start: meetings that were recording when the app died are recovered and marked "interrupted". */
 export async function recoverCrashed() {
-  const list = (await all('sessions')).filter((s) => s.status === 'recording' && s.id !== R?.id);
+  const list = (await all('sessions')).filter((s) => (s.status === 'recording' && s.id !== R?.id) || (s.status === 'importing' && Date.now() - (s.lastHeartbeat || s.startedAt) > 120000 && !importing.has(s.id)));
   for (const s of list) {
     const w = new Worker(new URL('./workers/recorder.worker.js', import.meta.url), { type: 'module' });
     await new Promise((res) => { w.onmessage = (e) => e.data.type === 'recovered' && res(); w.postMessage({ type: 'recover', sessionId: s.id }); setTimeout(res, 15000); });

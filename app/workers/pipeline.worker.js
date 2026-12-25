@@ -8,6 +8,7 @@ import { decodeWav, encodeWav } from '../../src/lib/wav.js';
 import { decodePowerset, framesToTurns, soloMask } from '../../src/lib/powerset.js';
 import { rebuildSession } from '../lib/assembly.js';
 import { OUTPUT_FORMATS } from '../lib/settings.js';
+import { codeOf, nameOf, decideLock, needsRedo, hasNonLatin, meetingLanguage } from '../lib/language.js';
 
 let cfg = null; // {base, settings}
 const status = { asr: 'idle', diar: 'idle', asrRetryAt: 0, diarRetryAt: 0, asrError: '', diarError: '' };
@@ -31,14 +32,12 @@ async function asrStep() {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) { status.asr = 'offline'; return false; }
   const job = await pendingSnippets('asr'); if (!job) { status.asr = 'idle'; return false; }
   const { session, snippet } = job; status.asr = 'working';
-  const fmt = OUTPUT_FORMATS[session.outputFormat] || OUTPUT_FORMATS.roman;
   let blob; try { blob = await snippetBlob(snippet); } catch (e) { await update('snippets', snippet.id, (s) => { s.asr = 'done'; s.asrError = 'audio missing'; }); return true; }
-  const r = await transcribe({ key: cfg.settings.groqKey, blob, filename: snippet.file, model: fmt.model, language: fmt.language, translate: fmt.translate, prompt: fmt.prompt === 'roman' ? cfg.settings.romanPrompt : undefined });
+  const { r, tr } = await transcribeSnippet(session, snippet, blob);
   if (r.ok) {
-    let tr = { text: r.json.text, words: r.json.words, segments: (r.json.segments || []).map((g) => ({ start: g.start, end: g.end, text: g.text })), language: r.json.language };
-    if (fmt.prompt === 'roman') tr = await romanFallback(tr, blob, snippet);
     await put('transcripts', { id: snippet.id, snippetId: snippet.id, sessionId: snippet.sessionId, ...tr });
     await update('snippets', snippet.id, (s) => { s.asr = 'done'; });
+    await maybeLockLanguage(session.id);
     status.asrError = ''; dirty.add(snippet.sessionId); return true;
   }
   const attempts = (snippet.asrAttempts || 0) + 1;
@@ -54,33 +53,102 @@ async function asrStep() {
 }
 
 const countWords = (t) => (t || '').trim().split(/\s+/).filter(Boolean).length;
+const toTr = (j) => ({ text: (j.text || '').trim(), words: j.words, segments: (j.segments || []).map((g) => ({ start: g.start, end: g.end, text: g.text.trim() })).filter((g) => g.text), language: j.language });
+
+/**
+ * One snippet → transcript, for any language.
+ *  english: Whisper's translate endpoint (works from any language).
+ *  native:  automatic language detection; if the meeting's language is known and this snippet was detected as a
+ *           different (non-English) one, it is redone in the meeting's language.
+ *  roman:   as native, then written in Latin letters by a Groq LLM. For Hindi meetings the faster single-call path
+ *           validated in Phase 0 is used (English mode + Hinglish prompt, with the low-word-count fallback).
+ */
+async function transcribeSnippet(session, snippet, blob) {
+  const key = cfg.settings.groqKey, fmt = session.outputFormat in OUTPUT_FORMATS ? session.outputFormat : 'roman';
+  const asr = (o) => transcribe({ key, blob, filename: snippet.file, model: 'whisper-large-v3', ...o });
+  if (fmt === 'english') { const r = await asr({ translate: true }); return { r, tr: r.ok && { ...toTr(r.json), language: 'translated to English' } }; }
+  const L = meetingLanguage(session);
+  if (fmt === 'roman' && L === 'hi') {
+    const r = await asr({ language: 'en', prompt: cfg.settings.romanPrompt });
+    return { r, tr: r.ok && { ...(await romanFallback(toTr(r.json), blob, snippet)), detected: 'hi' } };
+  }
+  const r = await asr({});
+  if (!r.ok) return { r };
+  let tr = toTr(r.json); const det = codeOf(tr.language); tr.detected = det;
+  if (needsRedo(det, L)) {
+    const r2 = await asr({ language: L });
+    if (r2.ok) { tr = { ...toTr(r2.json), language: nameOf(L), detected: det, redoneAs: L }; logEvent(snippet.sessionId, 'asr_language_redo', { snippet: snippet.index, detected: det, as: L }); }
+  }
+  if (fmt === 'roman') tr = await romanise(tr, tr.redoneAs || L || det);
+  return { r, tr };
+}
+
+/** After each transcript: lock the meeting to its majority language, and requeue snippets detected as another one. */
+async function maybeLockLanguage(sid) {
+  const sess = await get('sessions', sid);
+  if (!sess || meetingLanguage(sess) || sess.outputFormat === 'english') return;
+  const sn = new Map((await bySession('snippets', sid)).map((x) => [x.id, x]));
+  const trs = (await bySession('transcripts', sid)).filter((t) => sn.has(t.snippetId));
+  const code = decideLock(trs.map((t) => ({ code: t.detected ?? codeOf(t.language), sec: (sn.get(t.snippetId).durationMs || 0) / 1000 })));
+  if (!code) return;
+  await update('sessions', sid, (x) => { x.lockedLanguage = code; });
+  let redo = 0;
+  for (const t of trs) if (needsRedo(t.detected ?? codeOf(t.language), code)) {
+    await update('snippets', t.snippetId, (s) => { s.asr = 'pending'; s.asrAttempts = 0; }); redo++;
+  }
+  logEvent(sid, 'language_locked', { language: code, redo });
+}
+
+/** Groq retires chat models without notice (the Llama ones this app first used are gone), so use whichever is available. */
+const PREFERRED_LLMS = ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b', 'openai/gpt-oss-20b'];
+let available = null;
+async function chatModels() {
+  if (!available) {
+    try { const r = await fetch(`${GROQ_BASE}/models`, { headers: { Authorization: `Bearer ${cfg.settings.groqKey}` } }); available = r.ok ? (await r.json()).data.map((m) => m.id).filter((id) => !/whisper|guard|orpheus|tts|allam/i.test(id)) : []; } catch { available = []; }
+  }
+  const pref = [cfg.settings.llmModel, ...PREFERRED_LLMS];
+  return [...new Set([...pref.filter((m) => !available.length || available.includes(m)), ...available])];
+}
+async function chat(system, user) {
+  for (const model of await chatModels()) {
+    try {
+      const res = await fetch(`${GROQ_BASE}/chat/completions`, { method: 'POST', headers: { Authorization: `Bearer ${cfg.settings.groqKey}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model, temperature: 0, ...(/gpt-oss/.test(model) ? { reasoning_effort: 'low' } : {}), messages: [{ role: 'system', content: system }, { role: 'user', content: user }] }) });
+      if (res.ok) { const c = (await res.json()).choices?.[0]?.message?.content; if (c) return c.replace(/<think>[\s\S]*?<\/think>/g, '').trim(); continue; }
+      if (res.status === 404 || res.status === 400) { available = (available || []).filter((m) => m !== model); continue; }
+      if (res.status === 429) continue;
+      return null;
+    } catch { return null; }
+  }
+  return null;
+}
+/** Native-script transcript → Latin letters, segment by segment (keeps timestamps for speaker alignment). */
+async function romanise(tr, code) {
+  if (!hasNonLatin(tr.text)) return tr;
+  const segs = tr.segments?.length ? tr.segments : [{ start: 0, end: 0, text: tr.text }];
+  const lang = code && code !== 'en' ? nameOf(code) : 'non-English';
+  const eg = code === 'hi' ? ' (e.g. "मैं कल भेज दूँगा" -> "main kal bhej dunga")' : '';
+  const sys = `Convert each numbered line of this ${lang} conversation transcript into Latin letters, the way people type ${lang} on WhatsApp${eg}. Lines may also contain English or another language: write everything that is not in Latin letters in Latin letters, and keep English words in normal English spelling. Do not translate, summarise or merge lines. Keep the same numbering, one line per number, nothing else.`;
+  const txt = await chat(sys, segs.map((g, i) => `${i + 1}: ${g.text}`).join('\n'));
+  if (txt == null) return { ...tr, romanised: 'failed' };
+  const map = {}; for (const line of txt.split('\n')) { const m = /^\s*(\d+)\s*[:.)-]\s*(.*)$/.exec(line); if (m) map[+m[1]] = m[2].trim(); }
+  const out = segs.map((g, i) => ({ ...g, text: map[i + 1] || g.text }));
+  return { ...tr, text: out.map((g) => g.text).join(' '), words: null, segments: tr.segments?.length ? out : [], nativeText: tr.text, romanised: true };
+}
 /**
  * Forcing English on mostly-Hindi audio can make Whisper translate or silently skip speech. If the romanised
  * result is implausibly short for the snippet's length, re-transcribe with automatic language detection and
- * romanise that with a Groq LLM (segment by segment, so timestamps for speaker alignment are kept).
+ * romanise that (segment by segment, so timestamps for speaker alignment are kept).
  */
 async function romanFallback(tr, blob, snippet) {
   const sec = (snippet.durationMs || 0) / 1000, words = countWords(tr.text);
   if (sec < 4 || words / sec >= cfg.settings.minWordsPerSec) return tr;
   const r2 = await transcribe({ key: cfg.settings.groqKey, blob, filename: snippet.file, model: 'whisper-large-v3' });
   if (!r2.ok) return { ...tr, fallback: 'failed:' + r2.status };
-  const segs = (r2.json.segments || []).map((g) => ({ start: g.start, end: g.end, text: g.text.trim() })).filter((g) => g.text);
-  if (countWords(r2.json.text) <= words * 1.2 || !segs.length) return { ...tr, fallback: 'no-better' };
-  let out = segs;
-  if (/[\u0900-\u097F]/.test(r2.json.text)) { // Devanagari → romanise, one numbered line per segment
-    const body = segs.map((g, i) => `${i + 1}: ${g.text}`).join('\n');
-    const sys = 'Convert each numbered line of this Hindi/Hinglish meeting transcript into Romanised Hinglish, the way Indians type Hindi in Latin letters (e.g. "मैं कल भेज दूँगा" -> "main kal bhej dunga"). Keep English words in normal spelling. Do not translate, summarise or merge lines. Keep the same numbering, one line per number, nothing else.';
-    try {
-      const res = await fetch(`${GROQ_BASE}/chat/completions`, { method: 'POST', headers: { Authorization: `Bearer ${cfg.settings.groqKey}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model: cfg.settings.llmModel, temperature: 0, messages: [{ role: 'system', content: sys }, { role: 'user', content: body }] }) });
-      if (res.ok) {
-        const txt = (await res.json()).choices?.[0]?.message?.content || ''; const map = {};
-        for (const line of txt.split('\n')) { const m = /^\s*(\d+)\s*[:.)-]\s*(.*)$/.exec(line); if (m) map[+m[1]] = m[2].trim(); }
-        out = segs.map((g, i) => ({ ...g, text: map[i + 1] || g.text }));
-      }
-    } catch {}
-  }
-  logEvent(snippet.sessionId, 'asr_fallback', { snippet: snippet.index, wordsBefore: words, wordsAfter: countWords(out.map((g) => g.text).join(' ')) });
-  return { text: out.map((g) => g.text).join(' '), words: null, segments: out, language: r2.json.language, fallback: 'auto+romanised', firstPass: tr.text };
+  const t2 = toTr(r2.json);
+  if (countWords(t2.text) <= words * 1.2 || !t2.segments.length) return { ...tr, fallback: 'no-better' };
+  const out = await romanise(t2, codeOf(t2.language));
+  logEvent(snippet.sessionId, 'asr_fallback', { snippet: snippet.index, wordsBefore: words, wordsAfter: countWords(out.text) });
+  return { ...out, fallback: 'auto+romanised', firstPass: tr.text };
 }
 
 // ---------------- speaker detection ----------------

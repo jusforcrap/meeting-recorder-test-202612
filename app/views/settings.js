@@ -1,5 +1,6 @@
 import { h } from '../../src/ui.js';
 import { getSettings, saveSettings, OUTPUT_FORMATS, DEFAULTS } from '../lib/settings.js';
+import { LANGUAGES } from '../lib/language.js';
 import { all, del } from '../lib/db.js';
 import { configurePipeline } from '../main.js';
 
@@ -12,7 +13,8 @@ export async function render() {
     h('div', { class: 'card' }, h('h2', {}, 'Transcription (Groq, free)'),
       h('p', { class: 'mut' }, 'Get a free key at console.groq.com → API Keys. It is stored only on this phone. Meeting audio is sent to Groq for transcription; everything else stays on the phone.'),
       h('label', { class: 'col' }, h('span', {}, 'Groq API key'), h('input', { type: 'password', value: s.groqKey, placeholder: 'gsk_…', onchange: (e) => save({ groqKey: e.target.value.trim() }) })),
-      h('label', { class: 'col' }, h('span', {}, 'Default transcript language'), h('select', { onchange: (e) => save({ outputFormat: e.target.value }) }, Object.entries(OUTPUT_FORMATS).map(([k, v]) => h('option', { value: k, selected: k === s.outputFormat }, v.label))))),
+      h('label', { class: 'col' }, h('span', {}, 'Default spoken language'), h('select', { onchange: (e) => save({ language: e.target.value }) }, LANGUAGES.map(([k, v]) => h('option', { value: k, selected: k === s.language }, v)))),
+      h('label', { class: 'col' }, h('span', {}, 'Default transcript style'), h('select', { onchange: (e) => save({ outputFormat: e.target.value }) }, Object.entries(OUTPUT_FORMATS).map(([k, v]) => h('option', { value: k, selected: k === s.outputFormat }, v.label))))),
     h('div', { class: 'card' }, h('h2', {}, 'Recording'),
       num('pauseSplitMs', 'Pause that splits snippets (ms)', 'Snippets end at a pause this long once they are 10 s+ long.'),
       num('maxSnippetMs', 'Maximum snippet length (ms)', 'Long monologues are cut at this length.'),

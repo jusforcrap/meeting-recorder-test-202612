@@ -3,7 +3,7 @@ import { all, bySession } from '../lib/db.js';
 import { getSettings } from '../lib/settings.js';
 import { R } from '../recording.js';
 
-export const STATUS = { new: ['Not started', ''], recording: ['Recording', 'rec'], interrupted: ['Interrupted', 'warn'], processing: ['Processing', 'warn'], ready: ['Ready', 'ok'] };
+export const STATUS = { new: ['Not started', ''], recording: ['Recording', 'rec'], interrupted: ['Interrupted', 'warn'], processing: ['Processing', 'warn'], importing: ['Importing', 'warn'], ready: ['Ready', 'ok'] };
 export async function render() {
   const s = await getSettings();
   const sessions = (await all('sessions')).sort((a, b) => b.startedAt - a.startedAt);

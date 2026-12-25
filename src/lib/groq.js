@@ -42,7 +42,7 @@ export function transcribe({ key, blob, filename = 'audio.wav', model = 'whisper
 }
 
 export const TRANSLIT_PROMPT = 'You convert Hindi/Hinglish transcripts into Romanized Hinglish, the way Indians type Hindi in Latin letters on WhatsApp (e.g. "मैं कल आऊँगा" -> "main kal aaunga"). Keep English words in normal English spelling. Do NOT translate, summarize, fix grammar, or add anything. Preserve the order of words. Output only the converted text.';
-export async function transliterate({ key, text, model = 'llama-3.3-70b-versatile', base = GROQ_BASE }) {
+export async function transliterate({ key, text, model = 'qwen/qwen3.8-27b', base = GROQ_BASE }) {
   const r = await call(`${base}/chat/completions`, {
     method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ model, temperature: 0, messages: [{ role: 'system', content: TRANSLIT_PROMPT }, { role: 'user', content: text }] }),

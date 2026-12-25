@@ -83,15 +83,25 @@ async function recover(id) {
   return out;
 }
 
+async function init(d) {
+  const prior = await bySession('snippets', d.sessionId); const sess = await get('sessions', d.sessionId);
+  S = { id: d.sessionId, dir: await sessionDir(d.sessionId), vad: await loadVad(d.base), seg: new Segmenter(d.segConfig), frames: 0, store: [], storeBase: 0, openStart: null, cur: null,
+    nextIndex: prior.length ? Math.max(...prior.map((p) => p.index)) + 1 : 0, speechMs: 0, saved: 0, baseSpeechMs: sess?.speechMs || 0, baseRecordedMs: sess?.recordedMs || 0,
+    anchors: [{ frame: 0, wall: d.at }], resumedAt: d.at, recMs: 0, paused: false, stopped: false, lastProb: 0 };
+  S.writer = new Writer(S.dir);
+}
 self.onmessage = async (ev) => {
   const d = ev.data;
   try {
-    if (d.type === 'start') {
-      const prior = await bySession('snippets', d.sessionId); const sess = await get('sessions', d.sessionId);
-      S = { id: d.sessionId, dir: await sessionDir(d.sessionId), vad: await loadVad(d.base), seg: new Segmenter(d.segConfig), frames: 0, store: [], storeBase: 0, openStart: null, cur: null,
-        nextIndex: prior.length ? Math.max(...prior.map((p) => p.index)) + 1 : 0, speechMs: 0, saved: 0, baseSpeechMs: sess?.speechMs || 0, baseRecordedMs: sess?.recordedMs || 0,
-        anchors: [{ frame: 0, wall: d.at }], resumedAt: d.at, recMs: 0, paused: false, stopped: false, lastProb: 0 };
-      S.writer = new Writer(S.dir);
+    if (d.type === 'import') {
+      // an existing recording (e.g. a phone-call file), decoded to 16 kHz on the main thread, run through the same VAD + snippet pipeline
+      await init(d); const n = Math.floor(d.samples.length / FRAME);
+      for (let i = 0; i < n; i++) { await onFrame({ frame: d.samples.subarray(i * FRAME, (i + 1) * FRAME) }); if (i % 2000 === 0) postMessage({ type: 'progress', done: i / n }); }
+      for (const e of S.seg.flush(S.frames)) await handle(e);
+      await update('sessions', S.id, (s) => { s.speechMs = S.speechMs; s.recordedMs = Math.round(n * FRAME_MS); s.lastHeartbeat = Date.now(); });
+      S.stopped = true; postMessage({ type: 'imported', saved: S.saved, speechMs: S.speechMs });
+    } else if (d.type === 'start') {
+      await init(d);
       d.port.onmessage = (m) => (S.chain = (S.chain || Promise.resolve()).then(() => onFrame(m.data)));
       S.hb = setInterval(heartbeat, 5000);
       S.live = setInterval(() => postMessage({ type: 'live', frames: S.frames, prob: S.lastProb, open: S.openStart != null, saved: S.saved, speechMs: S.speechMs }), 1000);
